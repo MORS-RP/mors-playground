@@ -1,0 +1,86 @@
+{
+  "format": "mors-playground.recording",
+  "version": "1",
+  "description": "A recorded chat for the MORS Playground's replay mode: Ilya at the Lantern, seven turns. The user messages and Mara's replies were written by hand for this demo (no model wrote them); synthetic, CC0 1.0. Each turn keeps its seed and clock, so replaying the turns with the same preset, card and lorebook rebuilds the same traces.",
+  "license": "CC0-1.0",
+  "selections": {
+    "pov": "second_present",
+    "muses": [
+      "cartographer",
+      "cook"
+    ]
+  },
+  "model": {
+    "id": "hand-written (no model)",
+    "context": 8192,
+    "prefill": true,
+    "system_role": true,
+    "reasoning": false
+  },
+  "context_limit": 6000,
+  "turns": [
+    {
+      "seed": "1001",
+      "clock": {
+        "instant": "2026-12-24T19:05:00+00:00",
+        "zone": "Europe/London"
+      },
+      "user": "I shake off the rain, take the stool nearest the fire and ask for a bowl. On the way in I passed the old mill by the river. Is anyone still living there?",
+      "reply": "Mara sets a bowl in front of you before you finish asking. Steam curls off the stew.\n\"Nobody lives at the mill,\" she says. \"It burned ten winters back. The miller got out. The wheel didn't.\"\nShe slides a heel of bread after the bowl.\n<sign>Stew: 2 coins. Bread: free if you're polite.</sign>\n[MOOD: quiet]"
+    },
+    {
+      "seed": "1002",
+      "clock": {
+        "instant": "2026-12-24T19:09:00+00:00",
+        "zone": "Europe/London"
+      },
+      "user": "Any news from the docks? The harbourmaster looked ready to kill someone when I came off the ferry.",
+      "reply": "Mara snorts. \"Oswin always looks like that. Counting other people's money does it to a man.\"\nShe leans on the bar and lowers her voice. \"Word is he owes the Customs House more than his wages cover.\" [RUMOUR: the harbourmaster owes the Customs House money]\nA porter at the end of the bar laughs too loudly, and she straightens up again.\n[MOOD: busy]"
+    },
+    {
+      "seed": "1003",
+      "clock": {
+        "instant": "2026-12-24T19:13:00+00:00",
+        "zone": "Europe/London"
+      },
+      "user": "Why are the ships so late this week? My parcels should have sailed two days ago.",
+      "reply": "\"Fog,\" Mara says, as if the word tastes bad. \"It sits on the harbour mouth all day. Captains won't risk the rocks blind.\"\nShe glances at the window, where there is nothing to see but grey.\n\"And nobody's lit the lighthouse on Gannet Rock in three nights. That's the part folk don't say out loud.\" [RUMOUR: the lighthouse keeper sold the lamp oil]\n<sign>Fog. Stay in.</sign>\n[MOOD: uneasy]"
+    },
+    {
+      "seed": "1004",
+      "clock": {
+        "instant": "2026-12-24T19:17:00+00:00",
+        "zone": "Europe/London"
+      },
+      "user": "Then who keeps ringing that bell out on the point? I heard it twice on the way here.",
+      "reply": "Mara's hand stops on the glass she is drying.\n\"Nobody rings that bell.\" She sets the glass down very carefully. \"It's the drowned bell. It rings itself, and the gulls go quiet when it does.\"\nShe pours you something stronger than you asked for, and doesn't charge you for it.......\n[MOOD: uneasy]"
+    },
+    {
+      "seed": "1504",
+      "clock": {
+        "instant": "2026-12-24T19:21:00+00:00",
+        "zone": "Europe/London"
+      },
+      "user": "Tell me again about that place by the river you mentioned when I came in. Who owned it?",
+      "reply": "Mara frowns. \"By the river? The old tannery, you mean. It belonged to the Pell family, last anyone heard.\"\nShe wrinkles her nose. \"Smells worse than it looks, and it looks bad.\"\n[MOOD: quiet]"
+    },
+    {
+      "seed": "1600",
+      "clock": {
+        "instant": "2026-12-24T19:25:00+00:00",
+        "zone": "Europe/London"
+      },
+      "user": "No, the mill. The one that burned. Did the miller really get out?",
+      "reply": "\"Ah. The mill.\" Mara nods slowly. \"Tobin Ash got out with his boots on fire and nothing else. He mends nets under the harbour wall now.\"\nShe almost smiles. \"Some say his ghost still grinds there at night. Hard to have a ghost when you're still alive.\" [RUMOUR: the miller's ghost still grinds at night]\n[MOOD: amused]"
+    },
+    {
+      "seed": "1007",
+      "clock": {
+        "instant": "2026-12-24T19:29:00+00:00",
+        "zone": "Europe/London"
+      },
+      "user": "I'll take a room for the night. And if that bell rings again, wake me.",
+      "reply": "Mara takes a key from the hook behind her and puts it in your palm.\n\"Top of the stairs, the door that sticks. If the bell rings, traveller, you won't need waking.\"\n<sign>Rooms: 5 coins. Quiet: extra.</sign>\n[MOOD: warm]"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+# Tests and the replay mode, without a model
+gradio==6.34.0
+jsonschema>=4.18
+regex>=2024.5.15
+pytest>=8

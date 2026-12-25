@@ -1,0 +1,131 @@
+{
+  "format": "mors.lore",
+  "version": "0.1",
+  "book": {
+    "name": "Sallow Point",
+    "description": "The harbour town around the Lantern. A small demo book for the MORS Playground: one entry of each kind that makes a trace interesting. Synthetic, CC0 1.0.",
+    "language": "en",
+    "license": "CC0-1.0"
+  },
+  "scan": {
+    "depth": 4,
+    "include_names": true,
+    "sources": ["chat"],
+    "whole_words": true,
+    "max_recursion": 2
+  },
+  "entries": [
+    {
+      "id": "sallow_point",
+      "title": "Sallow Point",
+      "comment": "Constant: in every prompt.",
+      "content": "Sallow Point is a small harbour town of slate roofs, net sheds and steep lanes. The Lantern is its oldest tavern; travellers who arrive on the evening ferry usually end up there.",
+      "activation": { "mode": "always" },
+      "placement": { "slot": "before_character" },
+      "order": 10
+    },
+    {
+      "id": "harbourmaster",
+      "title": "The harbourmaster",
+      "comment": "Keyword entry whose text names the Customs House, which wakes that entry by recursion.",
+      "content": "Oswin Tarrant has been harbourmaster for twelve years. He keeps the port's books himself and is rarely seen far from the Customs House.",
+      "activation": {
+        "mode": "triggered",
+        "triggers": [{ "type": "keyword", "keys": ["harbourmaster", "Oswin"] }]
+      },
+      "order": 100
+    },
+    {
+      "id": "customs_house",
+      "title": "The Customs House",
+      "comment": "Usually reached by recursion from the harbourmaster entry.",
+      "content": "The Customs House is the only stone building on the waterfront. Its clerks weigh every cargo, and its cellar is said to hold more than the ledgers admit.",
+      "activation": {
+        "mode": "triggered",
+        "triggers": [{ "type": "keyword", "keys": ["Customs House"] }]
+      },
+      "order": 110
+    },
+    {
+      "id": "lighthouse",
+      "title": "The lighthouse on Gannet Rock",
+      "content": "The lighthouse on Gannet Rock has been dark for three nights. Its keeper, Hesper Vane, has not been seen in town since the last oil delivery.",
+      "activation": {
+        "mode": "triggered",
+        "triggers": [{ "type": "keyword", "keys": ["lighthouse", "Gannet Rock"] }]
+      },
+      "order": 120
+    },
+    {
+      "id": "fog_week",
+      "title": "Fog this week",
+      "comment": "Placed in the chat itself, two messages from the end (at_depth).",
+      "content": "This week a sea fog sits on the harbour mouth; ships wait outside rather than risk the rocks.",
+      "activation": {
+        "mode": "triggered",
+        "triggers": [{ "type": "keyword", "keys": ["fog", "ships"] }]
+      },
+      "placement": { "slot": "at_depth", "depth": 2, "role": "system" },
+      "order": 100
+    },
+    {
+      "id": "dock_smugglers",
+      "title": "Dock talk: smugglers",
+      "comment": "One of two members of the group dock_talk: only one dock rumour reaches the prompt.",
+      "content": "Dock talk this week: a smuggler's skiff was seen unloading at night below the net sheds.",
+      "activation": {
+        "mode": "triggered",
+        "triggers": [{ "type": "keyword", "keys": ["docks", "quay"] }],
+        "group": { "names": ["dock_talk"], "weight": 60 }
+      },
+      "order": 130
+    },
+    {
+      "id": "dock_strike",
+      "title": "Dock talk: the porters",
+      "comment": "The other member of dock_talk.",
+      "content": "Dock talk this week: the porters threaten to stop work unless they are paid last month's wages.",
+      "activation": {
+        "mode": "triggered",
+        "triggers": [{ "type": "keyword", "keys": ["docks", "quay"] }],
+        "group": { "names": ["dock_talk"], "weight": 40 }
+      },
+      "order": 130
+    },
+    {
+      "id": "drowned_bell",
+      "title": "The drowned bell",
+      "comment": "Sticky for two replies after it fires, then rests for three.",
+      "content": "Out on the point hangs the drowned bell, salvaged from a wreck. Locals say it rings by itself the night before someone in town dies.",
+      "activation": {
+        "mode": "triggered",
+        "triggers": [{ "type": "keyword", "keys": ["bell"] }],
+        "timing": { "sticky": 2, "cooldown": 3 }
+      },
+      "order": 140
+    },
+    {
+      "id": "old_mill",
+      "title": "The old mill",
+      "comment": "Its key, 'mill', is in the chat only early on; once it is more than four messages back, the entry stops at the key check.",
+      "content": "The old mill by the river burned down ten winters ago. The miller, Tobin Ash, got out alive and now mends nets below the harbour wall.",
+      "activation": {
+        "mode": "triggered",
+        "triggers": [{ "type": "keyword", "keys": ["mill", "miller"] }]
+      },
+      "order": 150
+    },
+    {
+      "id": "gull_omen",
+      "title": "Gull omens",
+      "comment": "Fires half of the time: a seeded roll decides.",
+      "content": "Fishermen in Sallow Point count gulls: a single gull on a roof means a letter is coming, three mean a funeral.",
+      "activation": {
+        "mode": "triggered",
+        "triggers": [{ "type": "keyword", "keys": ["gull", "gulls"] }],
+        "probability": 0.5
+      },
+      "order": 160
+    }
+  ]
+}

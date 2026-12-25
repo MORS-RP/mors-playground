@@ -1,0 +1,8 @@
+# Gradio itself comes from `sdk_version` in README.md. ZeroGPU supports torch 2.8–2.13.
+# Without torch/spaces the app still runs and live mode shows the assembled prompt as a preview.
+spaces
+torch==2.13.0
+transformers>=4.56
+accelerate
+jsonschema>=4.18
+regex>=2024.5.15

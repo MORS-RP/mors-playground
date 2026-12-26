@@ -9,8 +9,7 @@ from .logic import Evaluator, Limit, Unit, truthy
 from .preset import diag, msg_raw
 from .util import deep_copy, js_trim, norm_num, utf16_len
 
-BOOL_TRUE = {"true", "yes", "on", "1"}
-BOOL_FALSE = {"false", "no", "off", "0"}
+from .captext import BOOL_FALSE, BOOL_TRUE, convert_as, strip_and_tidy, _first_two_breaks  # noqa: F401
 
 
 class CommitResult:
@@ -19,31 +18,6 @@ class CommitResult:
 
 def _u16(text, i):
     return jsregex.utf16_index(text, i)
-
-
-def convert_as(text, kind):
-    """`as` conversion of §9.4. Raises state.OpError(reason)."""
-    if kind is None or kind == "text":
-        return text
-    if kind == "number":
-        n = logic.as_number(text)
-        if n is None:
-            raise state.OpError("not_numeric")
-        return n
-    if kind == "bool":
-        t = js_trim(text)
-        low = t.lower() if t.isascii() else None
-        if low in BOOL_TRUE:
-            return True
-        if low in BOOL_FALSE:
-            return False
-        raise state.OpError("not_bool")
-    if kind == "json":
-        try:
-            return json.loads(text)
-        except ValueError:
-            raise state.OpError("json")
-    return text
 
 
 def resolve_op(op, m, rx):
@@ -77,57 +51,14 @@ def resolve_op(op, m, rx):
     return out
 
 
-def strip_and_tidy(R, ranges):
-    """§9.4 step 4: remove the union of the ranges (code point indexes), then tidy if anything was removed."""
-    if not ranges:
-        return R
-    merged = []
-    for a, b in sorted(ranges):
-        if a == b:
-            continue
-        if merged and a <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], b)
-        else:
-            merged.append([a, b])
-    if not merged:
-        return R
-    out = []
-    points = []
-    last = 0
-    for a, b in merged:
-        out.append(R[last:a])
-        points.append(sum(len(x) for x in out))
-        last = b
-    out.append(R[last:])
-    text = "".join(out)
-    # trailing spaces and tabs on the lines that held a removed range
-    lines = re.split(r"(\r\n|\n|\r)", text)
-    pos = 0
-    res = []
-    for k in range(0, len(lines), 2):
-        line = lines[k]
-        start, end = pos, pos + len(line)
-        if any(start <= p <= end for p in points):
-            line = line.rstrip(" \t")
-        res.append(line)
-        pos = end
-        if k + 1 < len(lines):
-            res.append(lines[k + 1])
-            pos += len(lines[k + 1])
-    text = "".join(res)
-    text = re.sub(r"(?:\r\n|\n|\r){3,}", lambda m: _first_two_breaks(m.group(0)), text)
-    return js_trim(text)
-
-
-def _first_two_breaks(s):
-    br = re.findall(r"\r\n|\n|\r", s)
-    return br[0] + br[1]
-
-
 def run_stage_transforms(P, effect, input_kind, text, on, troots, names, diags, records, reads, when_false,
                          ran, on_edit=False):
     """Run the transforms of one effect on one text (§10.2). Appends records; returns the new text."""
+    troots = dict(troots)
+    host_fns = troots.pop("_host_fns", None)
     tev = Evaluator(troots, options=None, record_reads=True)
+    if host_fns:
+        tev.host_fns = host_fns
     for td in P.transforms:
         if not td.applies(effect, input_kind, 0, on_edit=on_edit):
             continue
@@ -186,8 +117,23 @@ def run_stage_transforms(P, effect, input_kind, text, on, troots, names, diags, 
     return text
 
 
+def _troots(H, st, opts, A, names):
+    chat, state_root = H.roots(st.copy())
+    return {"opt": opts, "chat": chat, "state": state_root, "global": A.roots["global"], "char": names["char"],
+            "user": names["user"], "_host_fns": H.chat.host_fns(H.P.state_doc)}
+
+
+def _sdiags(ds):
+    from .preset import sdiag
+    return [sdiag(d) for d in ds]
+
+
 def commit_reply(P, A, inp):
-    """The commit stage for the reply in `inp["reply"]` after assembly `A`."""
+    """The commit stage for the reply in `inp["reply"]` after assembly `A` (Preset revision 16: MORS State's
+    captures, commit parts and replay, State §6, §7, §8.1)."""
+    from . import chatstate
+    from .chatstate import Chat, Ctx
+    H = A.host
     C = CommitResult()
     C.diagnostics = []
     diags = C.diagnostics
@@ -224,24 +170,19 @@ def commit_reply(P, A, inp):
     history_all = inp.get("history") or []
     is_continue = gtype == "continue" and target_idx is not None
     # the state of the path as the host holds it when nothing is committed
-    if is_continue:
-        _, sts, _ = state.replay(P.variables, inp.get("state"), history_all, target_idx + 1)
-        held_state = sts[-1] if sts else A.start_state
-    else:
-        held_state = A.snapshot
+    held_st = H.derive(target_idx + 1) if is_continue else A.snapshot_st
     if gtype in ("quiet", "impersonate"):
         C.status, C.reason = "discarded", gtype
-        C.state_after = deep_copy(held_state)
+        C.state_after = H.view(held_st)
         C.reply_id = None
         return C
     if status == "stopped":
         C.status = "kept_stopped"
-        troots = {"opt": opts, "chat": held_state["chat"], "global": A.roots["global"], "char": names["char"],
-                  "user": names["user"]}
+        troots = _troots(H, held_st, opts, A, names)
         ran = {}
         wf = {}
-        C.stored = run_stage_transforms(P, "stored", "assistant", (reply_text if not is_continue else R) or "", {"reply": True}, troots, names, diags,
-                                        C.transforms, C.reads, wf, ran)
+        C.stored = run_stage_transforms(P, "stored", "assistant", (reply_text if not is_continue else R) or "",
+                                        {"reply": True}, troots, names, diags, C.transforms, C.reads, wf, ran)
         whole = C.stored
         if is_continue:
             whole = (history_all[target_idx].get("content") or "") + C.stored
@@ -249,166 +190,86 @@ def commit_reply(P, A, inp):
                                          diags, C.transforms, C.reads, wf, ran)
         C.when_false = sorted(wf.values(), key=lambda x: (0 if x["effect"] == "stored" else 1,))
         C.unmatched = _unmatched(P, ran, C.transforms)
-        C.state_after = deep_copy(held_state)
+        C.state_after = H.view(held_st)
         return C
     C.status = "committed"
-    S0 = A.state_level == "S0"
-    # ---- template part and picks (§9.5)
+    S0 = H.s0
+    # ---- template part, picks and lore part (§9.5, State §7.1)
     template_ops = [{"op": "set", "var": w["target"], "value": deep_copy(w["value"])} for w in A.writes
                     if w["staged"]]
     picks = deep_copy(A.staged["picks"])
+    lore_part = deep_copy(getattr(A, "lore_part", []) or [])
+    tcommit = None
     if is_continue:
-        tmsg = history_all[target_idx]
-        tcommit, _, _, _ = state.active_commit(tmsg)
-        template_ops = deep_copy((tcommit or {}).get("template") or []) + template_ops
-        joined = deep_copy((tcommit or {}).get("picks") or {})
+        tsw = Chat.active(H.chat.msgs[target_idx])
+        tcommit = tsw.get("commit") or {}
+        template_ops = deep_copy(tcommit.get("template") or []) + template_ops
+        joined = deep_copy(tcommit.get("picks") or {})
         joined.update(picks)
         picks = joined
     if S0:
-        template_ops, picks = [], {}
-    # ---- captures over R (§9.4)
+        template_ops, picks, lore_part = [], {}, []
+    # ---- captures (§9.4, State §6.5): the reply text, against the baseline, the lore part, template part and picks
+    base_st = A.base_st
     if is_continue:
         text = msg_raw(history_all[target_idx]) + (R or "")
-        base_state = state.start_state(P.variables, inp.get("state"))
-        _, sts, _ = state.replay(P.variables, inp.get("state"), history_all, target_idx)
-        base_state = deep_copy(sts[-1]) if sts else base_state
-        work_chat = dict(base_state["chat"])
-        for op in template_ops:
-            try:
-                tmp = dict(work_chat)
-                state.apply_op(tmp, op)
-                work_chat = tmp
-            except state.OpError:
-                pass
+        work = base_st.copy()
+        scratch = Ctx()
+        for item in lore_part:
+            w_, doc_ = H.chat.book_writer((item.get("ref") or {}).get("binding"))
+            H.chat.apply_whole(work, item.get("ops") or [], w_, doc_, base_st, scratch)
+        H.chat.replay_one_by_one(work, template_ops, "preset", P.state_doc, base_st, scratch, "", None)
+        work.picks.update(deep_copy(picks))
     else:
         text = reply_text or ""
-        work_chat = deep_copy(A.working_chat) if not S0 else state.declared_defaults(P.variables)
-    croots = {"opt": opts, "chat": work_chat}
-    cev = Evaluator(croots, record_reads=True)
-    # Preset revision 15 §9.4: each capture is all or nothing on its own. `entries` holds, in document order, every
-    # capture that ran: (def, regex, matches, trace record, matching failure or None).
-    entries = []
-    for cd in P.captures:
-        rec = {"id": cd.id, "ran": False, "no_match": True, "matches": [], "ranges": [], "ops": []}
-        C.captures.append(rec)
-        if not cd.valid:
-            continue
-        if cd.when is not None:
-            cev.unit = Unit("capture", cd.id, "when", cd.when_src, "/captures/%d/when" % cd.idx)
-            try:
-                ok = truthy(cev.eval(cd.when))
-            except Limit:
-                ok = False
-            if not ok:
-                continue
-        rec["ran"] = True
-        try:
-            rx = jsregex.compile_js(cd.pattern, cd.flags)
-            ms = list(rx.finditer(text, timeout=transforms.TIME_BUDGET_S))
-        except TimeoutError:
-            entries.append((cd, None, [], rec, {"capture": cd.id, "reason": "timeout", "message": "the pattern ran "
-                                                "over its time budget", "path": "/captures/%d/pattern" % cd.idx}))
-            continue
-        except Exception:
-            entries.append((cd, None, [], rec, {"capture": cd.id, "reason": "regex_error",
-                                                "message": "the pattern could not run",
-                                                "path": "/captures/%d/pattern" % cd.idx}))
-            continue
-        rec["matches"] = [m.group(0) for m in ms]
-        rec["ranges"] = [[_u16(text, m.start()), _u16(text, m.end())] for m in ms]
-        rec["no_match"] = not ms
-        entries.append((cd, rx, ms, rec, None))
+        work = A.work_st.copy()
+        work.picks.update(deep_copy(picks))
+    cev = Evaluator({}, record_reads=True)
+    info = {"opt": opts, "ev": cev, "global": A.roots["global"]}
+    cctx = Ctx(making=True)
+    records, errors, tidied = H.chat.run_captures("reply", text, work, base_st, cctx, info)
+    C.captures = info["trace"]
+    C.stripped = info["stripped"]
     for d in cev.diags:
         u = d["unit"]
         diags.append(diag(d["code"], d["level"], d["message"], id=u.owner_id, path=u.path, src=u.src,
                           index=d["pos_index"], data=d.get("data")))
     C.reads.extend(cev.reads)
-    # ---- §9.4 step 2: apply one capture at a time, each on a copy of the working copy
-    records = []      # §9.5 capture records, in document order
-    errors = []       # §9.4 step 3, in document order
-    failed_ids = set()
-    work = dict(work_chat)
-    for cd, rx, ms, rec, merr in entries:
-        if merr is not None:
-            errors.append(merr)
-            failed_ids.add(cd.idx)
-            continue
-        if not ms or S0:
-            continue  # applied with no operation: no record (at S0 operations are ignored, §9.6)
-        trial = dict(work)
-        rops, ferr = [], None
-        for mi, m in enumerate(ms):
-            for oi, op in enumerate(cd.ops):
-                try:
-                    rop = resolve_op(op, m, rx)
-                    state.apply_op(trial, rop)
-                except state.OpError as e:
-                    ferr = {"capture": cd.id, "match": mi, "op": oi, "reason": e.reason,
-                            "message": "operation %s failed: %s" % (op["op"], e.reason),
-                            "path": "/captures/%d/ops/%d" % (cd.idx, oi)}
-                    break
-                rops.append(rop)
-            if ferr:
-                break
-        if ferr:
-            errors.append(ferr)
-            failed_ids.add(cd.idx)
-            continue
-        work = trial
-        rec["ops"] = rops
-        records.append({"capture": cd.id, "ops": rops})
-    C.capture_errors = [{k: e[k] for k in ("capture", "match", "op", "reason") if k in e} for e in errors]
-    for e in errors:
-        data = {k: e[k] for k in ("capture", "match", "op", "reason") if k in e}
-        diags.append(diag("capture.error", "error", e["message"], id=e["capture"], path=e["path"], data=data))
-    # ---- strip (§9.4 step 4): applied captures with strip: true, except ranges that overlap a failed match
-    failed_ranges = [(m.start(), m.end()) for cd, rx, ms, rec, merr in entries if cd.idx in failed_ids
-                     for m in ms]
-    cp_ranges = []
-    for cd, rx, ms, rec, merr in entries:
-        if cd.idx in failed_ids or not cd.strip:
-            continue
-        for m in ms:
-            a, b = m.start(), m.end()
-            if any(a < fb and fa < b for fa, fb in failed_ranges):
-                continue
-            cp_ranges.append((a, b))
-    merged = []
-    for a, b in sorted(cp_ranges):
-        if a == b:
-            continue
-        if merged and a <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], b)
-        else:
-            merged.append([a, b])
-    C.stripped = [[_u16(text, a), _u16(text, b)] for a, b in merged]
-    tidied = strip_and_tidy(text, cp_ranges)
+    fallbacks = H.chat.make_fallbacks(work, base_st, cctx)
+    diags.extend(_sdiags(cctx.diags))
+    C.capture_errors = deep_copy(errors)
     # ---- the commit (§9.5) and the state after
-    C.commit = {"template": template_ops, "picks": picks, "captures": [] if S0 else records}
-    if C.capture_errors:
-        C.commit["capture_errors"] = deep_copy(C.capture_errors)
     if S0:
-        C.state_after = deep_copy(held_state if not is_continue else held_state)
+        C.commit = {"template": [], "picks": {}, "captures": []}
     else:
+        C.commit = {"template": template_ops, "picks": picks, "captures": records}
+        if lore_part:
+            C.commit = {"lore": lore_part, **C.commit}
+        keep_fb = deep_copy(tcommit.get("fallbacks") or []) if is_continue else fallbacks
+        if keep_fb:
+            C.commit["fallbacks"] = keep_fb
+        if is_continue and tcommit.get("agents"):
+            C.commit["agents"] = deep_copy(tcommit["agents"])
+    if errors:
+        C.commit["capture_errors"] = deep_copy(errors)
+    if S0:
+        C.state_after = H.view(held_st)
+    else:
+        after = base_st.copy()
+        rctx = Ctx()
+        H.chat.apply_commit(after, C.commit, "/reply/commit", reply.get("id", "reply"), base_st, rctx)
         if is_continue:
-            after = deep_copy(base_state)
-        else:
-            after = deep_copy(A.snapshot)
-        tmp_diags = []
-        state.apply_commit(after, C.commit, "/reply/commit", reply.get("id", "reply"), tmp_diags)
-        if is_continue:
-            tmsg = history_all[target_idx]
-            _, _, manuals, mwhere = state.active_commit(tmsg)
-            state.apply_manuals(after, manuals, "/history/%d%s" % (target_idx, mwhere), tmsg.get("id"), tmp_diags)
-        diags.extend(tmp_diags)
-        C.state_after = after
+            tm = H.chat.msgs[target_idx]
+            tsw = Chat.active(tm)
+            H.chat.apply_manuals(after, tsw.get("manual"), tsw["where"] + "/manual", tm["id"], rctx)
+        diags.extend(_sdiags(rctx.diags))
+        C.state_after = H.view(after)
+        held_st = after
     # ---- stored and display (§9.4 step 5, §10.1)
-    troots = {"opt": opts, "chat": C.state_after["chat"], "global": A.roots["global"], "char": names["char"],
-              "user": names["user"]}
+    troots = _troots(H, held_st, opts, A, names)
     ran = {}
     wf = {}
-    stored_in = tidied
-    C.stored = run_stage_transforms(P, "stored", "assistant", stored_in, {"reply": True}, troots, names, diags,
+    C.stored = run_stage_transforms(P, "stored", "assistant", tidied, {"reply": True}, troots, names, diags,
                                     C.transforms, C.reads, wf, ran)
     C.display = run_stage_transforms(P, "display", "assistant", C.stored, {"reply": True}, troots, names, diags,
                                      C.transforms, C.reads, wf, ran)

@@ -14,11 +14,13 @@ MORS_ROOT = os.environ.get("MORS_REPO") or VENDORED
 DATA = os.path.join(SPACE, "data")
 
 # How many cases each suite must find, so that a wrong path or a lost file fails loudly.
-# The vendored copy is pinned in fixtures/mors/PIN.json; a MORS_REPO checkout is expected at MORS main with
-# Preset 0.1 revision 15 (per-capture records).
-# MORS_EXPECT_COUNTS="lore=81,preset=105,logic=775" overrides.
-COUNTS_VENDORED = {"lore": 83, "preset": 123, "logic": 775}
-COUNTS_REPO = {"lore": 83, "preset": 123, "logic": 775}
+# The vendored copy is pinned in fixtures/mors/PIN.json; a MORS_REPO checkout is expected at MORS Preset 0.1
+# revision 15 (branch preset-rev15-captures: per-capture records, two new cases on main's 121).
+# MORS State 0.1 has 81 cases (tests/state/cases, branch state-0.1); the vendored copy has none yet, so
+# tests/test_state_cases.py is skipped there and with a checkout that lacks the directory.
+# MORS_EXPECT_COUNTS="lore=81,preset=105,logic=775,state=81" overrides.
+COUNTS_VENDORED = {"lore": 83, "preset": 135, "logic": 775, "state": 81}
+COUNTS_REPO = {"lore": 83, "preset": 135, "logic": 775, "state": 81}
 
 
 def expected_count(suite):

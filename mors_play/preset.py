@@ -12,7 +12,9 @@ import math
 import os
 from datetime import datetime
 
-from . import jsregex, logic, state, transforms
+import re
+
+from . import chatstate, jsregex, logic, state, transforms
 from .logic import Check, Evaluator, Limit, Unit, as_number, parse_expr, parse_template, truthy, values_equal
 from .util import deep_copy, is_blank, js_trim, parse_seed, pos_of
 
@@ -40,6 +42,23 @@ def preset_schema():
     return _SCHEMA
 
 
+_VALIDATOR = None
+
+
+def _preset_validator():
+    """The Preset schema's validator; since revision 16 the schema `$ref`s the State schema's `$defs` across files, so
+    the State schema is registered under its `$id`."""
+    global _VALIDATOR
+    if _VALIDATOR is None:
+        import jsonschema
+        from referencing import Registry, Resource
+        with open(os.path.join(DATA, "schemas", "state-0.1.schema.json"), encoding="utf-8") as f:
+            state = json.load(f)
+        reg = Registry().with_resource(state["$id"], Resource.from_contents(state))
+        _VALIDATOR = jsonschema.Draft202012Validator(preset_schema(), registry=reg)
+    return _VALIDATOR
+
+
 def substitute_names(text, names):
     """Name substitution in data (Preset §6.4)."""
     if not isinstance(text, str) or not text:
@@ -49,6 +68,12 @@ def substitute_names(text, names):
     text = re.sub(r"\{\{(char|user)\}\}", lambda m: ch if m.group(1).lower() == "char" else us, text,
                   flags=re.IGNORECASE | re.ASCII)
     return text.replace("<BOT>", ch).replace("<CHAR>", ch).replace("<USER>", us)
+
+
+def sdiag(d):
+    """A MORS State engine diagnostic (`chatstate.diag`) as this module writes diagnostics."""
+    return {"code": d["code"], "level": d["level"], "message": d.get("message") or d["code"], "id": d.get("id"),
+            "path": d.get("path"), **({"data": d["data"]} if d.get("data") is not None else {})}
 
 
 def cost_of(text):
@@ -146,6 +171,7 @@ class Preset:
         self.chat_vars = {}
         self.turn_vars = {}
         self.option_by_id = {}
+        self.state_doc = None  # revision 16: the preset's State members as a MORS State document (owner `chat`)
 
     @property
     def id(self):
@@ -241,9 +267,7 @@ def load_preset(raw):
         # §12: a document that is not a MORS preset gets only a `schema` finding, no reserved-name check
         D.append(diag("preset.invalid", "error", "not a MORS preset", data={"check": "schema"}))
         return P
-    import jsonschema
-    validator = jsonschema.Draft202012Validator(preset_schema())
-    errors = list(validator.iter_errors(raw))
+    errors = list(_preset_validator().iter_errors(raw))
     reserved = _reserved_paths(raw, "")
     if errors:
         P.refused = True
@@ -255,7 +279,124 @@ def load_preset(raw):
     for p in reserved:
         D.append(diag("preset.invalid", "error", "reserved member name", path=p, data={"check": "reserved_name"}))
     _static_checks(P)
+    # the State document's captures follow the preset's checks: one validity, one parsed `when` (§9.4)
+    for cd in P.captures:
+        if cd.idx < len(P.state_doc.captures):
+            scd = P.state_doc.captures[cd.idx]
+            scd.valid = cd.valid
+            scd.when = cd.when
+            scd.when_src = cd.when_src
     return P
+
+
+STATE_KINDS = ("template", "condition", "capture_when", "transform_when", "transform")  # §7.8: they may read state
+_DECL_PATH = re.compile(r"(chat|state\.([a-z][a-z0-9_]{0,63}))\.([a-z][a-z0-9_]{0,63})((?:\.[A-Za-z0-9_]{1,64}|\[\])*)\Z")
+_VAR_ID = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+
+
+def _uses(P):
+    return {d.get("namespace"): d for d in (P.state_doc.decl.get("uses") or []) if isinstance(d, dict)} \
+        if P.state_doc is not None else {}
+
+
+def preset_decl_path(P, path):
+    """MORS State §3.7 at load: a declaration path the preset may read -> (declaration or None, type or None, has
+    segments), or None. A `chat` path must name a declared variable (and its fields); a `state.<key>` path is checked
+    against `uses` only: the owner's declarations are known at bind."""
+    if not isinstance(path, str):
+        return None
+    m = _DECL_PATH.match(path)
+    if not m:
+        return None
+    segs = re.findall(r"\.[A-Za-z0-9_]{1,64}|\[\]", m.group(4))
+    if m.group(1) != "chat":
+        key = m.group(2)
+        dep = _uses(P).get(key)
+        if key == "chat" or dep is None or (dep.get("variables") is not None and m.group(3) not in dep["variables"]):
+            return None
+        return None, None, bool(segs)
+    decl = P.state_doc.vars.get(m.group(3)) if P.state_doc is not None else None
+    if decl is None:
+        return None
+    T = decl
+    for seg in segs:
+        tt = chatstate.type_of(T)
+        if seg == "[]":
+            if tt == "list":
+                T = T.get("items") or {}
+            elif tt == "map":
+                T = T.get("values") or {}
+            else:
+                return None
+        else:
+            f = (T.get("fields") or {}) if tt == "map" else None
+            if f is None or seg[1:] not in f:
+                return None
+            T = f[seg[1:]]
+    return decl, T, bool(segs)
+
+
+def state_host_funcs(P):
+    """`Check.host_funcs` for `state_label`, `state_rank` and `state_instructions` (§7.5, State §3.7)."""
+    def check(name):
+        def f(parser, args, tok):
+            a0 = args[0]
+            if a0.k != "lit" or not isinstance(a0.a, str):
+                parser.semantic(logic.start_of(a0), "%s needs a string literal naming a declaration" % name,
+                                "state_path_literal")
+                return
+            r = preset_decl_path(P, a0.a)
+            if r is None:
+                parser.semantic(a0.pos, "%r names no declaration this may read" % a0.a, "state_path")
+            elif name == "state_rank" and r[1] is not None and not (
+                    chatstate.type_of(r[1]) == "text" and r[1].get("enum") and r[1].get("ordered") is True):
+                parser.semantic(a0.pos, "%r is not an ordered enum" % a0.a, "state_rank_path")
+            elif name == "state_instructions" and r[2]:
+                parser.semantic(a0.pos, "%r does not name a variable" % a0.a, "state_instructions_path")
+        return f
+    return {"state_label": (2, 2, check("state_label")), "state_rank": (2, 2, check("state_rank")),
+            "state_instructions": (1, 1, check("state_instructions"))}
+
+
+def state_check(P, kind, **kw):
+    """A `Check` for an expression kind of §7.8, with the `state` root where the kind may read it (§7.3), its reads
+    checked against `uses` (State §4.2, at the root name), `#set state.<key>.<name>` targets (§7.1) and the State host
+    functions (§7.5)."""
+    if kind not in STATE_KINDS or P.state_doc is None:
+        return Check(kind, **kw)
+    uses = _uses(P)
+
+    def root_check(parser, base, segs):
+        if base.a != "state":
+            return
+        if not segs or segs[0][0] != "m":
+            parser.semantic(base.pos, "the whole state root is not readable; name a namespace in uses", "state_root")
+            return
+        key = segs[0][1]
+        dep = uses.get(key)
+        if key == "chat" or dep is None:
+            parser.semantic(base.pos, "state.%s: the preset does not list %r in uses" % (key, key), "state_uses")
+            return
+        if dep.get("variables") is not None and len(segs) > 1 and segs[1][0] == "m" and \
+                segs[1][1] not in dep["variables"]:
+            parser.semantic(base.pos, "state.%s.%s is not among the variables of the dependency" % (key, segs[1][1]),
+                            "state_variables")
+
+    def target(keys):
+        key = keys[0]
+        dep = uses.get(key)
+        if key == "chat":
+            return "write chat.<name>, not state.chat.<name>"
+        if dep is None:
+            return "state.%s: the preset does not list %r in uses" % (key, key)
+        if len(keys) < 2 or not _VAR_ID.match(keys[1]):
+            return "state.%s names no variable" % key
+        if dep.get("variables") is not None and keys[1] not in dep["variables"]:
+            return "state.%s.%s is not among the variables of the dependency" % (key, keys[1])
+        return None
+
+    return Check(kind, host_roots={"state"}, host_funcs=state_host_funcs(P), host_root_check=root_check,
+                 state_target=target if kind == "template" else None, **kw)
 
 
 def _static_checks(P):
@@ -291,22 +432,31 @@ def _static_checks(P):
         if "group" in item and item["group"] not in gids:
             invalid("unknown_group", "unknown group", id=iid, path=path + "/group")
 
-    # ---- variables
-    seen_vars = {}
-    for i, v in enumerate(raw.get("variables") or []):
-        key = (v["scope"], v["name"])
-        if key in seen_vars:
-            invalid("duplicate_variable", "duplicate variable", id=v["name"], path="/variables/%d/name" % i)
+    # ---- variables (revision 16, §9.2): MORS State variables with State's static checks and lints (State §3.5)
+    from .presetstate import preset_doc
+    sdoc = P.state_doc = preset_doc(raw)
+    state_bad_captures = set()
+    for d in sdoc.load_diags:
+        dpath = d.get("path") or ""
+        if dpath.startswith("/captures/"):
+            # regex, portability and `when` are checked with the captures below (§9.4, §10.4); State's target checks
+            # disable a capture (State §3.5)
+            if (d.get("data") or {}).get("check") in ("capture_var", "bracket_target"):
+                D.append(diag(d["code"], d["level"], "a capture target: %s" % d["data"]["check"], id=d.get("id"),
+                              path=dpath, data=d.get("data")))
+                state_bad_captures.add(int(dpath.split("/")[2]))
             continue
-        seen_vars[key] = v
-        P.variables.append(v)
-        if not logic.fits_type(v.get("default"), v.get("type", "any")):
-            D.append(diag("logic.type", "warning", "default does not match the declared type", id=v["name"],
-                          path="/variables/%d/default" % i))
-        if v["scope"] == "chat":
-            P.chat_vars[v["name"]] = v.get("type", "any")
-        elif v["scope"] == "turn":
-            P.turn_vars[v["name"]] = v
+        D.append(diag(d["code"], d["level"], d["code"], id=d.get("id"), path=d.get("path"), data=d.get("data")))
+    for i, v in enumerate(raw.get("variables") or []):
+        sc, name = v.get("scope", "chat"), v.get("name")
+        if sc == "chat" and sdoc.vars.get(name) is v:
+            P.variables.append(v)
+            P.chat_vars[name] = v.get("type", "any")
+        elif sdoc.host_vars.get((sc, name)) is v:
+            P.variables.append(v)
+            if sc == "turn":
+                P.turn_vars[name] = v
+    P.state_bad_captures = state_bad_captures
     # ---- ids across options, blocks, captures, transforms
     seen_ids = {}
 
@@ -448,7 +598,7 @@ def _static_checks(P):
                         invalid("placement_switch", "a case that is not a value of %s" % p["by"], id=bd.id,
                                 path=path + "/placement/cases/" + ck)
         if bd.when_src is not None:
-            node, errs = parse_expr(bd.when_src, Check("condition", choice_options=choice_ids))
+            node, errs = parse_expr(bd.when_src, state_check(P, "condition", choice_options=choice_ids))
             if errs:
                 parse_err(errs, bd.when_src, bd.id, path + "/when")
                 bd.valid = False
@@ -458,8 +608,9 @@ def _static_checks(P):
         if bd.content_src is not None:
             wrapper = bd.source is not None
             targets = []
-            tmpl, errs = parse_template(bd.content_src, Check("template", wrapper=wrapper, chat_vars=chat_names,
-                                                              choice_options=choice_ids), targets)
+            tmpl, errs = parse_template(bd.content_src, state_check(P, "template", wrapper=wrapper,
+                                                                    chat_vars=chat_names, choice_options=choice_ids),
+                                        targets)
             if errs:
                 parse_err(errs, bd.content_src, bd.id, path + "/content")
                 bd.valid = False
@@ -471,7 +622,7 @@ def _static_checks(P):
             # item that has load errors (`targets` holds the valid targets even then)
             for target, tpos in targets:
                 root, keys = target[0], target[1]
-                if len(keys) > 1:
+                if root in ("turn", "chat") and len(keys) > 1:
                     t = P.chat_vars.get(keys[0]) if root == "chat" else \
                         (P.turn_vars.get(keys[0]) or {}).get("type", "any")
                     if t not in (None, "any", "map"):
@@ -494,16 +645,17 @@ def _static_checks(P):
     # ---- captures
     for cd in P.captures:
         path = "/captures/%d" % cd.idx
+        if cd.idx in state_bad_captures:
+            cd.valid = False  # capture_var or bracket_target (State §3.5), reported above
         for j, op in enumerate(cd.ops):
             try:
-                name, keys = state.split_var(op["var"])
-            except state.OpError:
-                name = None
-            if name is None or name not in P.chat_vars:
-                cd.valid = False
-                invalid("capture_var", "a capture writes an undeclared variable", id=cd.id,
-                        path="%s/ops/%d/var" % (path, j))
-            elif keys and P.chat_vars.get(name) not in (None, "any", "map"):
+                ns, name, segs, _ = chatstate.parse_path(op.get("var"), templates=True)
+            except chatstate.OpError:
+                continue
+            # 7.1: a dotted key path into a variable not declared map or any (a bracket segment there is
+            # bracket_target, State §3.5)
+            if ns == "chat" and name in P.chat_vars and segs and segs[0][0] == "k" and \
+                    P.chat_vars.get(name) not in (None, "any", "map"):
                 D.append(diag("logic.type", "warning", "key path into a variable not declared map", id=cd.id,
                               path="%s/ops/%d/var" % (path, j)))
         flags_ok = len(set(cd.flags)) == len(cd.flags)
@@ -514,7 +666,7 @@ def _static_checks(P):
             cd.valid = False
             invalid("capture_not_portable", "captures must be portable", id=cd.id, path=path + "/pattern")
         if cd.when_src is not None:
-            node, errs = parse_expr(cd.when_src, Check("capture_when"))
+            node, errs = parse_expr(cd.when_src, state_check(P, "capture_when"))
             if errs:
                 parse_err(errs, cd.when_src, cd.id, path + "/when")
                 cd.valid = False
@@ -529,20 +681,20 @@ def _static_checks(P):
         path = "/transforms/%d" % td.idx
         checkable = True
         if td.when_src is not None:
-            node, errs = parse_expr(td.when_src, Check("transform_when"))
+            node, errs = parse_expr(td.when_src, state_check(P, "transform_when"))
             if errs:
                 parse_err(errs, td.when_src, td.id, path + "/when")
                 td.valid = False
             else:
                 td.when = node
                 multi_lint(node, td.when_src, td.id, path + "/when")
-        parts, errs = transforms.parse_find(td.find_src, Check("transform", part="find"))
+        parts, errs = transforms.parse_find(td.find_src, state_check(P, "transform", part="find"))
         if errs:
             parse_err(errs, td.find_src, td.id, path + "/find")
             td.valid = False
             checkable = False
         td.find_parts = parts
-        rparts, rerrs = transforms.parse_replace(td.replace_src, Check("transform", part="replace"))
+        rparts, rerrs = transforms.parse_replace(td.replace_src, state_check(P, "transform", part="replace"))
         if rerrs:
             parse_err(rerrs, td.replace_src, td.id, path + "/replace")
             td.valid = False
@@ -656,14 +808,27 @@ def _number_ok(v, od):
     return True
 
 
+def _reads_state_root(s):
+    """Whether a template or expression reads or writes the `state` root (`state.<key>`), as opposed to calling a State
+    host function, whose path argument is a string (§13: a call of `state_label`, `state_rank` or
+    `state_instructions` is not a use)."""
+    import re
+    # drop string literals so 'state.reach.river' inside a call does not count
+    bare = re.sub(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"", "''", s)
+    return re.search(r"(?<![A-Za-z0-9_.])state\s*[.\[]", bare) is not None
+
+
 def _derive_profiles(P):
     """Preset §13: the profiles a preset uses (a used profile brings the ones it builds on)."""
     raw = P.raw
     used = {"core"}
     logic_used = state_used = False
-    if (raw.get("requires") or {}).get("state") in ("S1", "S2"):
+    req_state = (raw.get("requires") or {}).get("state")
+    # revision 16: `requires.state` above S0 counts, and the object form always does; so do a non-empty `uses` or
+    # `migrations` (`state_version` alone does not)
+    if req_state in ("S1", "S2") or isinstance(req_state, dict):
         state_used = True
-    if raw.get("captures"):
+    if raw.get("captures") or raw.get("uses") or raw.get("migrations"):
         state_used = True
     for v in raw.get("variables") or []:
         if v.get("scope") == "chat":
@@ -683,17 +848,17 @@ def _derive_profiles(P):
                     logic_used = True
             if "pick(" in s:
                 state_used = True
-            if "chat." in s or "chat[" in s:
+            if "chat." in s or "chat[" in s or _reads_state_root(s):
                 state_used = True
     for od in P.options:
         if od.get("when") and "chat" in od["when"]:
             state_used = True
     for cd in P.captures:
-        if cd.when_src and "chat" in cd.when_src:
+        if cd.when_src and ("chat" in cd.when_src or _reads_state_root(cd.when_src)):
             state_used = True
     for td in P.transforms:
         for s in (td.when_src, td.find_src, td.replace_src):
-            if s and "chat." in s:
+            if s and ("chat." in s or _reads_state_root(s)):
                 state_used = True
     if raw.get("transforms"):
         used.add("transforms")
@@ -937,28 +1102,30 @@ def assemble(P, inp):
     target_id, target_idx = resolve_target(inp)
     A.target = target_id
     hist = history_all[:target_idx] if target_idx is not None else list(history_all)
-    start, prefix_states, replay_diags = state.replay(P.variables, inp.get("state"), hist)
-    snap = deep_copy(prefix_states[-1]) if prefix_states else deep_copy(start)
-    if gtype == "continue" and target_idx is not None:
-        tmsg = history_all[target_idx]
-        commit, cwhere, manuals, mwhere = state.active_commit(tmsg)
-        base = "/history/%d" % target_idx
-        state.apply_commit(snap, commit, base + cwhere, tmsg.get("id"), replay_diags, parts=("template", "picks"))
-        state.apply_manuals(snap, manuals, base + mwhere, tmsg.get("id"), replay_diags)
-        # §10.3: the partial text reads the state for the history that ends at the target, its whole commit
-        # (capture part included) and its manual commits included, as a history message at its place would
-        pstate = deep_copy(prefix_states[-1]) if prefix_states else deep_copy(start)
-        state.apply_commit(pstate, commit, base + cwhere, tmsg.get("id"), [])
-        state.apply_manuals(pstate, manuals, base + mwhere, tmsg.get("id"), [])
-        partial_chat = pstate["chat"]
-    diags.extend(replay_diags)
-    A.start_state = start
-    A.prefix_states = prefix_states
-    A.snapshot = deep_copy(snap)
+    # revision 16: the state is MORS State's (§9.6, State §8.1): the binding (the preset and the case's books), the
+    # chat start and the history's commits, replayed by writer
+    from .presetstate import Host
+    H = Host(P, inp, case_dir=inp.get("_case_dir"))
+    A.host = H
+    for d in H.load_diags + H.bind_diags:
+        diags.append(sdiag(d))
+    is_cont = gtype == "continue" and target_idx is not None
+    upto = len(hist)
+    rctx = chatstate.Ctx()
+    snap_st = H.snapshot(upto, cont_target=target_idx if is_cont else None, ctx=rctx)
+    for d in rctx.diags:
+        diags.append(sdiag(d))
+    base_st = H.derive(upto) if is_cont else snap_st.copy()  # the message's baseline: the base of max_step (§5.4)
+    prefix_sts = [H.derive(i + 1) for i in range(len(hist))]
+    partial_st = H.derive(target_idx + 1) if is_cont else None
+    A.start_state = H.view(H.start_state())
+    A.prefix_states = [H.view(x) for x in prefix_sts]
+    A.snapshot = H.view(snap_st)
+    A.snapshot_st = snap_st
+    A.base_st = base_st
     A.history_used = hist
     A.target_idx = target_idx
-    if state_level == "S0":
-        snap = {"chat": state.declared_defaults(P.variables), "picks": {}}
+    snap = A.snapshot
     turn_vars = {name: deep_copy(v.get("default")) for name, v in P.turn_vars.items()}
 
     # ---- lore entries per slot (§6.3)
@@ -1031,10 +1198,28 @@ def assemble(P, inp):
         "last_assistant": next((msg_content(m) for m in reversed(hist) if _msg_role(m) == "assistant"), None),
     }
     group_in = inp.get("group") or {}
-    working_chat = deep_copy(snap["chat"])
-    picks_map = deep_copy(snap["picks"])
+    # §8.1 step 3 and §9.3: the lore part, staged before any block runs; block content reads the snapshot (for a
+    # continue, the target's baseline), then the lore part (then, for a continue, the target's template part, picks
+    # and manual commits), then the template writes staged so far; block `when` reads the snapshot
+    work_st = base_st.copy()
+    lctx = chatstate.Ctx(making=True)
+    A.lore_part = H.stage_lore(H.lore_refs(lore_in), work_st, base_st, lctx)
+    for d in lctx.diags:
+        diags.append(sdiag(d))
+    if is_cont and not H.s0:
+        tm_ = H.chat.msgs[target_idx]
+        sw_ = chatstate.Chat.active(tm_)
+        c_ = sw_.get("commit") or {}
+        scratch = chatstate.Ctx()
+        H.chat.replay_one_by_one(work_st, c_.get("template"), "preset", P.state_doc, base_st, scratch, "", tm_["id"])
+        for k_, v_ in (c_.get("picks") or {}).items():
+            work_st.picks[k_] = deep_copy(v_)
+        H.chat.apply_manuals(work_st, sw_.get("manual"), "", tm_["id"], scratch)
+    working_chat, working_state = H.roots(work_st)
+    picks_map = deep_copy(work_st.picks)
+    host_fns = H.chat.host_fns(P.state_doc)
     roots = {
-        "opt": opts, "turn": turn_vars, "chat": working_chat, "global": inp.get("global") or {},
+        "opt": opts, "turn": turn_vars, "chat": working_chat, "state": working_state, "global": inp.get("global") or {},
         "char": names["char"], "user": names["user"],
         "card": None,  # filled after the append slots
         "persona": {"name": persona.get("name"), "description": substitute_names(persona.get("description", ""),
@@ -1049,6 +1234,60 @@ def assemble(P, inp):
     }
     ev = Evaluator(roots, seed=seed, state_level=state_level, picks=picks_map, chat_types=P.chat_vars,
                    turn_types={k: v.get("type", "any") for k, v in P.turn_vars.items()}, options=opt_info)
+    ev.host_fns = host_fns
+    staged_ns = {}  # (namespace, name) -> its value after the last write (State §5.2: conformed)
+    wctx = chatstate.Ctx(making=True)
+    s0_tried = []
+
+    def host_write(ev_, root, keys, v, pos, text):
+        """§9.2, §9.3: a `#set`, conformed to its declaration and staged with the snapshot as its base; a write that
+        does not fit is refused (`logic.type`, State §5.3). Returns whether the write was made."""
+        if root == "turn":
+            name = keys[0]
+            cur = turn_vars.get(name)
+            try:
+                newv = chatstate._set_in(cur, keys[1:], v) if len(keys) > 1 else v
+            except chatstate.OpError:
+                ev_.type_warn(pos, "a non-map is in the way of %s" % text, "path")
+                return False
+            decl = P.turn_vars.get(name)
+            if decl is not None and decl.get("type", "any") != "any":
+                try:
+                    newv = chatstate.conform(newv, {"type": decl["type"]})
+                except chatstate.OpError as e:
+                    ev_.type_warn(pos, "%s is declared %s" % (text, decl["type"]), e.reason)
+                    return False
+            turn_vars[name] = newv
+            ev_.check_built(newv)
+            return True
+        blk = ev_.unit.owner_id if ev_.unit is not None else None
+        if H.s0:
+            # §9.6 (State §8.2): at S0 writes are ignored, once per block that tried
+            if blk not in s0_tried:
+                s0_tried.append(blk)
+                diags.append(diag("state.unsupported", "warning", "S0: writes are ignored", id=blk))
+            return False
+        ns, name, rest = ("chat", keys[0], keys[1:]) if root == "chat" else (keys[0], keys[1], keys[2:])
+        var = chatstate.var_text(ns, name) + "".join("." + k for k in rest)
+        try:
+            r = H.chat.apply_op(work_st, {"op": "set", "var": var, "value": deep_copy(v)}, "preset", P.state_doc,
+                                base_st, wctx, blk)
+        except chatstate.OpError as e:
+            if e.reason == "denied":
+                # a template write's denial is a run-time problem of its block (Preset §7.8, §14): the block's id, at
+                # the target (not a bind diagnostic, so not the namespace key of State §14)
+                ev_.diag("state.denied", pos, "%s does not allow the writer preset" % var,
+                         {"var": var, "writer": "preset"})
+            else:
+                ev_.type_warn(pos, "%s: the write does not fit (%s)" % (text, e.reason), e.reason)
+            return False
+        if r in ("applied", "skipped"):
+            # a write that a lock skips is a write of the assembly; the staged value stays (§9.3, State §5.2 step 2)
+            staged_ns[(ns, name)] = work_st.ns[ns][name]
+            ev_.check_built(work_st.ns[ns][name])
+        return True
+
+    ev.host_write = host_write
 
     # ---- prompt transforms on lore entries (§6.3, §10)
     A.transform_records = []
@@ -1056,14 +1295,13 @@ def assemble(P, inp):
     when_false = {}
     ran_somewhere = {}
     tx_prompt = [td for td in P.transforms if td.valid and "prompt" in td.effects]
-    lore_state_roots = {"opt": opts, "chat": snap["chat"], "global": roots["global"], "char": names["char"],
-                        "user": names["user"]}
-
-    def run_prompt_transforms(text, input_kind, distance, on, tstate_chat, removed_ok=True):
-        """Prompt transforms on one target; returns the new text."""
-        troots = {"opt": opts, "chat": tstate_chat, "global": roots["global"], "char": names["char"],
+    def run_prompt_transforms(text, input_kind, distance, on, tstate, removed_ok=True):
+        """Prompt transforms on one target; returns the new text. `tstate` is the State state they read (§10.3)."""
+        tchat_, tstate_ = H.roots(tstate.copy())
+        troots = {"opt": opts, "chat": tchat_, "state": tstate_, "global": roots["global"], "char": names["char"],
                   "user": names["user"]}
         tev = Evaluator(troots, seed=seed, state_level=state_level, options=opt_info)
+        tev.host_fns = host_fns
         recs = []
         for td in tx_prompt:
             if not td.applies("prompt", input_kind, distance):
@@ -1141,7 +1379,7 @@ def assemble(P, inp):
     for sk, e in lore_order_keys:
         ref = {"binding": e["binding"], "entry": e["id"]}
         text = substitute_names(e["content"], names)
-        text, recs, reads = run_prompt_transforms(text, "lore", None, {"lore": ref}, snap["chat"])
+        text, recs, reads = run_prompt_transforms(text, "lore", None, {"lore": ref}, snap_st)
         lore_text_of[(e["binding"], e["id"])] = text
         A.transform_records.extend(recs)
         A.transform_reads_by_target.append((("lore", e["binding"], e["id"]), reads, False))
@@ -1193,7 +1431,7 @@ def assemble(P, inp):
         on = {"message": m["id"]}
         if "swipes" in m:
             on["swipe"] = m.get("active", 0)
-        tchat = prefix_states[i]["chat"] if state_level == "S2" else snap["chat"]
+        tchat = prefix_sts[i] if state_level == "S2" else snap_st
         if prole in ("user", "assistant"):
             content, recs, reads = run_prompt_transforms(content, role, distance, on, tchat)
         else:
@@ -1208,7 +1446,7 @@ def assemble(P, inp):
         content = msg_content(tm)
         on = {"message": tm["id"]}
         content, recs, reads = run_prompt_transforms(content, "assistant", 0, on,
-                                                     partial_chat if state_level == "S2" else snap["chat"])
+                                                     partial_st if state_level == "S2" else snap_st)
         partial = {"id": tm["id"], "content": content, "name": tm.get("name"), "records": recs, "reads": reads,
                    "on": on}
 
@@ -1226,8 +1464,9 @@ def assemble(P, inp):
             r["reason"] = "toggle_off"
         elif bd.when is not None:
             wroots = dict(roots)
-            wroots["chat"] = snap["chat"]
+            wroots["chat"], wroots["state"] = H.roots(snap_st.copy())
             wev = Evaluator(wroots, seed=seed, state_level=state_level, options=opt_info)
+            wev.host_fns = host_fns
             wev.unit = Unit("block", bd.id, "when", bd.when_src, "/blocks/%d/when" % bd.idx)
             try:
                 ok = truthy(wev.eval(bd.when))
@@ -1333,7 +1572,9 @@ def assemble(P, inp):
             continue
         snap_turn, snap_chat = deep_copy(turn_vars), deep_copy(working_chat)
         snap_picks, snap_sp, snap_sc = deep_copy(picks_map), deep_copy(ev.staged_picks), deep_copy(ev.staged_chat)
+        snap_work, snap_staged_ns = work_st.copy(), dict(staged_ns)
         n_writes, n_picks = len(ev.writes), len(ev.pick_records)
+        n_ev_diags = len(ev.diags)
         try:
             msgs, reason = _eval_block(bd, ev, source_text, example_messages, card_override, allow_overrides,
                                        names, role)
@@ -1348,9 +1589,26 @@ def assemble(P, inp):
             picks_map.update(snap_picks)
             ev.staged_picks = snap_sp
             ev.staged_chat = snap_sc
+            for k_ in list(work_st.ns):
+                if k_ != "chat" and k_ in snap_work.ns:
+                    work_st.ns[k_].clear()
+                    work_st.ns[k_].update(snap_work.ns[k_])
+            work_st.locked = snap_work.locked
+            staged_ns.clear()
+            staged_ns.update(snap_staged_ns)
             del ev.writes[n_writes:]
             del ev.pick_records[n_picks:]
             msgs, reason = [], "limit"
+        # run-time problems of the block's content and of its wrapper (§7.8, §14): a template write refused by its
+        # type (`logic.type`, §9.2) or by its target's owner (`state.denied`, §9.3), each with the block's id
+        for d in ev.diags[n_ev_diags:]:
+            u = d.get("unit")
+            data = dict(d.get("data") or {})
+            did = data.pop("_id", None)
+            diags.append(diag(d["code"], d["level"], d["message"],
+                              id=did if did is not None else (u.owner_id if u is not None else bd.id),
+                              path=u.path if u is not None else "/blocks/%d/content" % bd.idx,
+                              src=u.src if u is not None else bd.content_src, index=d["pos_index"], data=data))
         if f == "examples" and isinstance(msgs, tuple):
             examples_block = bd
             examples_units = msgs[0]
@@ -1567,10 +1825,19 @@ def assemble(P, inp):
     A.writes = ev.writes
     A.draws = ev.draw_records
     A.picks = ev.pick_records
-    staged_chat = {k: v for k, v in ev.staged_chat.items()}
+    A.staged = {"chat": {n: deep_copy(v) for (k, n), v in staged_ns.items() if k == "chat"},
+                "picks": deep_copy(ev.staged_picks)}
+    other = {}
+    for (k, n), v in staged_ns.items():
+        if k != "chat":
+            other.setdefault(k, {})[n] = deep_copy(v)
+    if other:
+        A.staged["namespaces"] = other
     if state_level == "S0":
-        staged_chat = {}
-    A.staged = {"chat": staged_chat, "picks": deep_copy(ev.staged_picks)}
+        A.staged = {"chat": {}, "picks": {}}
+    for d in wctx.diags:
+        diags.append(sdiag(d))
+    A.work_st = work_st
     A.working_chat = working_chat
     A.names = names
     A.opt_info = opt_info

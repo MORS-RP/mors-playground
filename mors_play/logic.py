@@ -67,12 +67,22 @@ class Limit(Exception):
 class Check:
     """The load-time context an expression or template is checked in (Preset §7.8 table)."""
 
-    def __init__(self, kind="template", wrapper=False, chat_vars=None, choice_options=None, part="replace"):
+    def __init__(self, kind="template", wrapper=False, chat_vars=None, choice_options=None, part="replace",
+                 host_roots=(), host_funcs=None, host_root_check=None, state_target=None):
         self.kind = kind
         self.wrapper = wrapper
         self.chat_vars = set(chat_vars) if chat_vars is not None else None
         self.choice_options = set(choice_options) if choice_options is not None else None
         self.part = part
+        # MORS Logic §11: roots and functions a host adds (MORS State §4.2 `state`, §3.7 `state_label`…).
+        # host_funcs: name -> (min args, max args or None, load check `f(parser, args, name_token)` or None)
+        self.host_roots = frozenset(host_roots or ())
+        self.host_funcs = dict(host_funcs or {})
+        # MORS Preset 0.1 revision 16 (State §4.2, Preset §7.1): `host_root_check(parser, root_node, segs)` checks a
+        # read of a host root where it stands; `state_target(keys)` says whether `#set state.<keys>` may be written
+        # (None: allowed; a string: the load error's message). Without it, `state` is no target.
+        self.host_root_check = host_root_check
+        self.state_target = state_target
 
     @property
     def is_when(self):
@@ -435,6 +445,8 @@ class Parser:
             else:
                 break
         if base.k == "root":
+            if base.a in self.check.host_roots and self.check.host_root_check is not None:
+                self.check.host_root_check(self, base, segs)
             if self.check.kind == "option_when" and base.a == "opt":
                 if not segs or segs[0][0] != "m":
                     # `opt` alone or `opt[x]`: points at the token after `opt`
@@ -452,6 +464,8 @@ class Parser:
         name = t.v
         if name in self.scope:
             return Node("var", t.s, name, lvl=lvl)
+        if name in self.check.host_roots:
+            return Node("root", t.s, name, lvl=lvl)
         if name not in ROOTS:
             self.semantic(t.s, "unknown root %r" % name, "unknown_root")
             return Node("root", t.s, name, lvl=lvl)
@@ -469,7 +483,8 @@ class Parser:
         # is an error of its own (`roll()` in a condition: a call the item may not make, and a wrong arity, both
         # at `roll`), so an unknown or forbidden function is reported even when a syntax error follows in its
         # arguments (`{{ foo(1 +) }}`: at `foo` and at `)`)
-        if name not in FUNCS:
+        host = self.check.host_funcs.get(name)
+        if name not in FUNCS and host is None:
             self.semantic(t.s, "unknown function %r" % name, "unknown_function")
         elif name in RANDOM_FNS and (self.check.is_when or self.check.kind == "transform"):
             self.semantic(t.s, "%s is not allowed here" % name, "random_in_condition")
@@ -483,6 +498,13 @@ class Parser:
         if not self.is_op(")"):
             self.fail()
         self.advance()
+        if host is not None and name not in FUNCS:
+            lo, hi, host_check = host
+            if len(args) < lo or (hi is not None and len(args) > hi):
+                self.semantic(t.s, "wrong number of arguments to %s" % name, "arity")
+            elif host_check is not None:
+                host_check(self, args, t)
+            return Node("call", t.s, name, args, lvl=lvl + 1)
         if name in FUNCS:
             lo, hi = FUNCS[name]
             if len(args) < lo or (hi is not None and len(args) > hi):
@@ -929,6 +951,12 @@ def _build(src, seq, check, errors, targets=None):
             if root_name in scope:
                 errors.append(LoadError(ts, "a loop variable cannot be assigned"))
                 bad = True
+            elif root_name == "state" and check.state_target is not None and keys:
+                msg = check.state_target(keys) if all(TARGET_KEY.match(kk) for kk in keys) else \
+                    "a key is 1 to 64 characters of [A-Za-z0-9_]"
+                if msg:
+                    errors.append(LoadError(ts, msg))
+                    bad = True
             elif root_name not in ("turn", "chat") or not keys:
                 errors.append(LoadError(ts, "#set writes turn.<name> or chat.<name>"))
                 bad = True
@@ -1223,6 +1251,8 @@ class Evaluator:
         self.staged_picks = {}
         self.unit = None
         self.tag_depth = 0
+        self.host_fns = {}  # MORS Logic §11: functions a host adds (see Check.host_funcs)
+        self.host_write = None  # MORS Preset 0.1 revision 16: `f(ev, root, keys, value, pos, text) -> made`
 
     # ---- records
 
@@ -1563,7 +1593,11 @@ class Evaluator:
         vals = [self.eval(a) for a in args]
         for v in vals:
             self.charge(work_size(v))
-        fn = getattr(self, "fn_" + name)
+        fn = getattr(self, "fn_" + name, None)
+        if fn is None:
+            # a host function (MORS Logic §11): host_fns[name](evaluator, args, pos, node)
+            hf = self.host_fns[name]
+            fn = lambda a, p, nd: hf(self, a, p, nd)  # noqa: E731
         n0 = len(self.diags)
         r = fn(vals, pos, node)
         self._failed = node if (r is None and len(self.diags) > n0) else None
@@ -1936,6 +1970,13 @@ class Evaluator:
         if target is None:
             return
         root, keys, text, _ = target
+        if self.host_write is not None:
+            # MORS Preset 0.1 revision 16: the host applies the write (MORS State §5.2: conformed, refused when its
+            # value does not fit, staged with the snapshot as its base); it returns whether the write was made
+            if self.host_write(self, root, keys, v, pos, text):
+                self.writes.append({"target": text, "value": v, "staged": root != "turn", "unit": self.unit,
+                                    "pos_index": pos})
+            return
         store = self.roots["turn"] if root == "turn" else self.roots["chat"]
         name = keys[0]
         if len(keys) == 1:

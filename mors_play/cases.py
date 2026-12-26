@@ -10,6 +10,7 @@ from .util import pos_of
 def load_case(path):
     with open(path, encoding="utf-8") as f:
         case = json.load(f)
+    case["_case_dir"] = os.path.dirname(os.path.abspath(path))  # where a case's `books` paths are resolved
     src = case.get("preset") or {}
     if "inline" in src:
         preset = src["inline"]
@@ -86,7 +87,17 @@ def _item_matches(exp, got):
 
 NORMATIVE_DATA = {
     "option.invalid_selection": ("reason",),
-    "capture.error": ("reason", "capture", "match", "op"),
+    "capture.error": ("reason", "capture", "match", "op", "binding"),
+    # MORS State §14, for the codes Preset revision 16 adopts
+    "state.lint": ("check",),
+    "state.locked": ("var", "writer"),
+    "state.denied": ("var", "writer"),
+    "state.missing_dependency": ("namespace", "var"),
+    "state.namespace_conflict": ("namespace",),
+    "state.migrate": ("namespace", "kind", "var", "to", "from"),
+    "state.effect_error": ("op", "reason"),
+    "state.manual_refused": ("op", "reason"),
+    "state.import": ("reason",),
     "logic.limit": ("limit",),
     "lore.unbound_anchor": ("slot", "fallback"),
     "preset.invalid": ("check",),
@@ -136,6 +147,21 @@ def match_diagnostics(exp, got, refused=False):
     return not extra
 
 
+PART_EMPTY = {"seeds": [], "lore": [], "template": [], "picks": {}, "captures": [], "fallbacks": [], "agents": []}
+
+
+def _norm_state(s):
+    """FORMAT: `namespaces: {}` equals an absent `namespaces`, `locked: []` an absent `locked`."""
+    if not isinstance(s, dict):
+        return s
+    out = dict(s)
+    if out.get("namespaces") in ({}, None):
+        out.pop("namespaces", None)
+    if out.get("locked") in ([], None):
+        out.pop("locked", None)
+    return out
+
+
 def compare(expect, res):
     """Problems between a case's `expect` and a run result, by the rules of tests/FORMAT.md."""
     probs = []
@@ -174,12 +200,15 @@ def compare(expect, res):
             if got is None:
                 probs.append((key, exp, None))
                 continue
-            # FORMAT (Preset revision 15): JSON equality except `capture_errors`, which compares item by item, in
-            # order, on the members each expected item lists; an expected commit without it asserts no failure
-            e2 = {k: v for k, v in exp.items() if k != "capture_errors"}
-            g2 = {k: v for k, v in got.items() if k != "capture_errors"}
-            if not _eq(e2, g2):
-                probs.append((key, exp, got))
+            # FORMAT (Preset revision 16): the parts compare one by one by JSON equality, an absent part equal to an
+            # empty one (State §7.1), except `capture_errors`, which compares item by item, in order, on the members
+            # each expected item lists; an expected commit without it asserts that no capture failed
+            parts = (set(exp) | set(got)) - {"capture_errors"}
+            for part in sorted(parts):
+                e_ = exp.get(part, PART_EMPTY.get(part))
+                g_ = got.get(part, PART_EMPTY.get(part))
+                if not _eq(e_, g_):
+                    probs.append(("commit.%s" % part, e_, g_))
             ee, ge = exp.get("capture_errors") or [], got.get("capture_errors") or []
             if len(ee) != len(ge):
                 probs.append(("commit.capture_errors", ee, ge))
@@ -188,6 +217,9 @@ def compare(expect, res):
                     for k, v in e.items():
                         if not _eq(g.get(k), v):
                             probs.append(("commit.capture_errors[%d].%s" % (i, k), v, g.get(k)))
+        elif key in ("snapshot", "staged", "state_after"):
+            if not _eq(_norm_state(exp), _norm_state(got)):
+                probs.append((key, exp, got))
         elif key == "turn":
             continue  # compared by the trace tests
         else:

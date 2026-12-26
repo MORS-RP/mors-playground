@@ -61,7 +61,18 @@
   },
   "includes_text": true,
   "includes_titles": true,
-  "diagnostics": [],
+  "diagnostics": [
+   {
+    "code": "state.lint",
+    "severity": "warning",
+    "message": "state.lint",
+    "data": {
+     "check": "unbounded"
+    },
+    "id": "rumours",
+    "path": "/variables/1"
+   }
+  ],
   "preset": {
    "id": "org.mors-rp.examples.lantern",
    "preset_version": "0.1.0",

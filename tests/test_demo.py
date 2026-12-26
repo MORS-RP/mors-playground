@@ -51,8 +51,12 @@ def test_lorebook_shape():
 
 
 def test_preset_is_valid():
+    # Preset revision 16: the Preset schema `$ref`s the State schema's `$defs`, registered under its `$id`
+    from referencing import Registry, Resource
     schema = load(os.path.join("schemas", "preset-0.1.schema.json"))
-    jsonschema.Draft202012Validator(schema).validate(load("lantern.preset.json"))
+    state = load(os.path.join("schemas", "state-0.1.schema.json"))
+    reg = Registry().with_resource(state["$id"], Resource.from_contents(state))
+    jsonschema.Draft202012Validator(schema, registry=reg).validate(load("lantern.preset.json"))
 
 
 def test_recording_shape():

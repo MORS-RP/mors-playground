@@ -62,10 +62,11 @@ GPU time comes from the visitor's ZeroGPU quota.
 
 - `mors_play/`: the engine, in plain Python, with docstrings that point at the spec sections. Lore activation
   (portable policy), preset assembly with MORS Logic, captures and the state commit (history-correct by
-  replaying commits), regex transforms, and Trace 0.3 documents. It passes the 83 MORS Lore conformance
-  cases, all 123 MORS Preset cases (Preset 0.1 revision 15) and the 775 rows of the MORS Logic table
-  (`pytest`). It is one of three independent implementations that run the same MORS conformance cases.
-  MORS State 0.1 and MORS Chat 0.1 are drafts and are not implemented here yet.
+  replaying commits), regex transforms, and Trace 0.3 documents. It passes the 83 MORS Lore 0.1 conformance
+  cases, all 135 MORS Preset cases (Preset 0.1 revision 16), the 81 MORS State 0.1 cases (draft) and the 775 rows of
+  the MORS Logic table (`pytest`), at the MORS tag `preview-2026-12`. It is one of three independent implementations
+  that run the same MORS conformance cases. State 0.1 runs as a library and in the case runner; the live chat in the
+  app still uses the Preset's own chat state. MORS Lore 0.2 and MORS Chat 0.1 (drafts) are not implemented here yet.
 - `data/`: the Lantern preset (the MORS example), Mara's card, the Sallow Point lorebook, the recorded chat
   and its trace. All synthetic, CC0.
 - `NOTES.md`: what works, what is out of scope, the model candidates.

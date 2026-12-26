@@ -1,10 +1,11 @@
 # MORS Playground: notes (v1)
 
-Status on 2026-12-25 (MORS Logic 0.1 revision 2, Preset 0.1 revision 13). Run the tests with
-`cd space && ../.venv/bin/python -m pytest -q` against the vendored fixtures (926 tests, ~12 s), or with
-`MORS_REPO=/path/to/mors` against a MORS checkout (1098 tests at MORS main `e9c533a`, ~25 s). The case-count
-tests expect the vendored pin (`tests/fixtures/mors/PIN.json`) or, with `MORS_REPO`, the counts of MORS main
-`e9c533a` (`tests/conftest.py`; `MORS_EXPECT_COUNTS=lore=…,preset=…,logic=…` overrides).
+Status on 2026-12-25 (MORS Logic 0.1 revision 2, Preset 0.1 revision 15, Lore 0.1 revision 7, and the MORS State 0.1
+draft). Run the tests with `cd space && ../.venv/bin/python -m pytest -q` against the vendored fixtures (1137 passed,
+2 skipped, ~25 s: the vendored copy has no State cases yet), or with `MORS_REPO=/path/to/mors` against a MORS
+checkout (the same at MORS main `ae93cd0`; 1219 passed on the `state-0.1` branch, which adds the 81 State cases).
+The case-count tests expect the vendored pin (`tests/fixtures/mors/PIN.json`) or, with `MORS_REPO`, the counts in
+`tests/conftest.py` (`MORS_EXPECT_COUNTS=lore=…,preset=…,logic=…,state=…` overrides).
 
 ## Conformance
 
@@ -15,6 +16,7 @@ At MORS main `e9c533a` (`MORS_REPO`); the vendored copy is older (Lore 70, Prese
 | MORS Lore 0.1, 81 cases (`tests/lore/cases`) | **81/81** | `tests/test_lore_cases.py` (a port of the editor's comparator) |
 | MORS Preset 0.1, 105 cases (`tests/preset/cases`) | **105/105** (`lantern` included) | `tests/test_preset_cases.py` |
 | MORS Logic table, 775 rows (`tests/logic/logic-cases.json`, Logic 0.1 revision 2) | **775/775** (the 16 `reads` rows included) | `tests/test_logic_table.py` (the FORMAT `mors.logic.cases` fixture and comparison rules) |
+| MORS State 0.1 draft, 81 cases (`tests/state/cases`, branch `state-0.1`) | **81/81**, no case changed, none expected to fail (one engine fix for the eleven readings, below) | `tests/test_state_cases.py` (FORMAT `mors.state.case`; skipped where the directory is absent) |
 | Trace 0.3 draft schema | every produced trace valid: the 105 case traces, the recorded chat, live, regenerate and preview traces | `tests/test_trace.py`, `tests/test_demo.py` |
 | Lantern turn vs `examples/trace/lantern-turn.json` | **equal** on every decision member (§6.1): options, snapshot, blocks, messages (role, content, origin), reads, writes, draws, picks, staged, removed, transforms, unmatched, when_false, diagnostics; captures, stripped, commit, state_after, stored, display, commit reads and transform records. Inputs equal too, including the `sha256` digests of the preset and of every case input (so the RFC 8785 code agrees). | `tests/test_trace.py` |
 
@@ -60,6 +62,20 @@ State (S2, by replaying the commits of the current path), Transforms (portable).
   tidy, the commit (template part, picks, capture records and `capture_errors`), `state_after`, stored and display transforms (and reasoning), kept stopped replies,
   discarded quiet/impersonate, continue (captures re-run over raw text + continuation). State per path by
   replay, with `state.replay` for operations that no longer apply.
+- **State** (`chatstate.py`, `state_cases.py`): MORS State 0.1 as a module of its own, at S2 ("MORS State 0.1: S2,
+  library only; Preset host; Lore 0.2 host (captures, effects)": it is history-correct for any chat it is given, and
+  the live chat still runs Preset 0.1 §9 in `state.py`). Declarations with every type and constraint, the static
+  checks and lints of §3.5, conforming with a base and `max_step` (§3.4, §5.4); owners in owner order, namespaces,
+  `uses`, `writers`, conflicts and the bind diagnostics (§4); every operation applied by a writer, with locks and
+  migrations (§5.2, §10.4, §11.2); captures of the three sources in the preset and in lorebooks, each all or nothing,
+  with typed resolution, bracket targets, structured values and `matches` (§6); lore effects, recorded verdict
+  fallbacks and agent parts (§15.2, §3.6, §15.3); commits and the state for a history by replay (§7, §8.1),
+  with seeds, greeting commits and the layers of §9.5 (the provisional group seeds rule included); swipes,
+  regenerate, continue, edit, reprocess, rebuild, fork and deletion folds (§10); levels S0, S1, S2 and "S2 within
+  window N" with the window form of a requirement (§8.2); normalising a snapshot and version changes (§11.3,
+  §11.4); the `mors.state` export (with `head` and `log`) and import (with and without a log, §12); and the host
+  functions `state_label`, `state_rank` and `state_instructions` (§3.7), which `logic.py` takes as host roots and
+  functions (MORS Logic §11; `Check(host_roots=…, host_funcs=…)`, `Evaluator.host_fns`, unused elsewhere).
 - **Trace** (`trace.py`): Trace 0.3 documents with the lore part in the 0.2 shape (decisions, deliveries,
   budget), `assembly` and `commit` in the FORMAT shapes, message origins, `producer.records` =
   `lore, assembly, assembly.reads, assembly.transforms, assembly.units, commit, commit.reads,
@@ -158,6 +174,18 @@ canonical list (what the trace records) and, folded, the shaped one.
 - **UI**: no swipes, continue or impersonate buttons (the engine handles continue and the generation types in
   the cases); no editing of messages or state; no upload of your own preset, card or lorebook (planned for v2).
 - **Agents**, retrieval evidence (semantic lore) and group chats are not used.
+- **MORS State 0.1** runs as a library and in its conformance runner only. The live chat and the Preset suite keep
+  MORS Preset 0.1 §9 (revision 15, `state.py`): a write of the wrong type is still stored with a warning there, and
+  presets cannot declare `uses`, `migrations` or user and greeting captures in the app. Not implemented: MORS Lore
+  0.2 conditions (`book.when`, `activation.when`, group `when`, `activations()`, the history counts and the
+  `state_condition` stop; a State case names the admitted entries) and Lore's `lore.unsupported` for a refused book;
+  MORS Agents beyond the case stubs (an agent part arrives as given; `continue` says whether it runs again); State
+  records in traces (Trace 0.3 §17.3: namespaces, the `greeting`, `rebuild` and `import` events); display hints
+  (§13); host size limits beyond the 1 MiB floor. Load errors for reads of a namespace a document neither owns nor
+  uses are checked only for the host functions' paths, not for every `chat` or `state` read. S1 and a window change
+  only the claim (`state.level`, the export's `level`, `window` and `log`): the engine always derives §8.1. A rebuild
+  in a group chat does not re-record greeting seeds (the format does not say which member's card a greeting is).
+  The static checks of §3.5 are implemented but no case exercises them yet.
 - **Profiles derivation** (`preset.profiles`, §13) scans the source text for `#set turn.`, `#each`, random
   functions and `chat` reads instead of walking the AST; it passes the nine profile cases but can be fooled by
   those words inside string literals.
@@ -186,6 +214,9 @@ mors_play/           the engine (Apache-2.0)
   transforms.py      transforms and capture patterns (§10, §9.4)
   jsregex.py         ECMAScript regex parsing, portable checks, translation
   state.py           operations, JSON merge/patch, S2 replay (§9.4–§9.6)
+  chatstate.py       MORS State 0.1: declarations, owners, operations, captures, commits, replay, levels,
+                     migrations, the mors.state snapshot, host functions
+  state_cases.py     mors.state.case runner and comparator
   commit.py          the commit stage (§9.3–§9.5, §10)
   trace.py           Trace 0.3 documents
   checks.py          Trace 0.3 §7 checks
@@ -230,7 +261,7 @@ tools/               sync_mors_fixtures.py, build_recorded_chat.py, preset_repor
 - `data/`: the Trace 0.3 schema and the Lantern trace example copied from the branch; `lantern.case.json` reshaped;
   `recorded-chat.trace.json` rebuilt with `tools/build_recorded_chat.py` (only the commit shape and the chat
   fingerprint changed; the operations are the same).
-- Result with `MORS_REPO pointing at the revision 15 branch`: 1136 passed (Logic 775, Preset 123, Lore 83, traces, demo). The vendored
+- Result with `MORS_REPO` at the branch `preset-rev15-captures`: 1136 passed (Logic 775, Preset 123, Lore 83, traces, demo). The vendored
   copy in `tests/fixtures/mors` is still at MORS main 4fbbc5c (before revision 15): 24 of its preset tests expect the
   old commit shape and fail until it is re-vendored.
 
@@ -238,5 +269,66 @@ tools/               sync_mors_fixtures.py, build_recorded_chat.py, preset_repor
 
 - Per-capture atomicity and records (`captures: [{capture, ops}]`, `capture_errors`) implemented by the
   capture-records helper.
-- `tests/fixtures/mors` refreshed from MORS main ae93cd0 (examples, tests; PIN.json updated). COUNTS_VENDORED and COUNTS_REPO: lore 83, preset 123, logic 775.
+- `tests/fixtures/mors` refreshed from MORS main ae93cd0 (examples, tests; PIN.json updated).
+  COUNTS_VENDORED and COUNTS_REPO: lore 83, preset 123, logic 775.
 - Result: 1136 passed, both with the vendored copy and with MORS_REPO.
+
+## 2026-12-25 — MORS State 0.1 (draft, branch `state-0.1`, with the second round of editorial answers)
+
+- New: `mors_play/chatstate.py` (State 0.1), `mors_play/state_cases.py` (the `mors.state.case` 0.1 runner and
+  comparator), `tests/test_state_cases.py` (reads `tests/state/cases` from `MORS_REPO`; skipped when the directory is
+  absent, as in the vendored copy), `data/schemas/state-0.1.schema.json` (the State schema, for imported documents).
+- `mors_play/logic.py`: host roots and host functions (MORS Logic §11) as opt-in `Check` and `Evaluator` members;
+  nothing changes for the Logic table or the Preset host, which pass none.
+- `tests/conftest.py`: the State count (70 with `MORS_REPO`, 0 vendored).
+- The comparator follows FORMAT strictly: a whole `state` member by JSON equality, commit parts one by one (absent
+  = empty, `null` = no commit, `capture_errors` item by item), `path`, `start`, an export's `log` by its parts, and
+  diagnostics as a multiset with no extra item. A mutation check (each listed member perturbed, 678 mutations over
+  the 70 cases) found every perturbation except the one FORMAT makes equal (an S0 commit's empty parts).
+- Result: the 70 State cases pass as written (no engine fix after the first run, no case changed, no `xfail`).
+  1208 passed with `MORS_REPO` at `state-0.1`; 1137 passed and 2 skipped with the vendored copy and at MORS main
+  `ae93cd0` (the one new test there is the comparator's own check).
+
+## 2026-12-25 — MORS State 0.1: the eleven readings in the text
+
+- The editors accepted the eleven readings this engine raised as questions (State's changelog, "the questions an
+  implementation raised"), with one change: a greeting's captures read the greeting's baseline like any message's,
+  the chat start's manual commits included (State §6.4). `Chat.baseline` now derives the history before the greeting
+  for every message (it left out the start's manual commits for an opening greeting); a greeting's commit still
+  replays before them (§8.1 step 3). Found by the new case `state-capture-greeting-02`, which failed before the fix.
+  The other ten readings were already the engine's.
+- `tests/conftest.py`: the State count is 81 with `MORS_REPO`. Backups of the changed files, with `SHA256SUMS`, were
+  kept outside the Space.
+- Result: the 81 State cases pass as written. 1219 passed with `MORS_REPO` at `state-0.1`; 1137 passed and 2 skipped
+  with the vendored copy and at MORS main `ae93cd0`. The mutation check finds 803 of 804 perturbations (the one left
+  is FORMAT's equal S0 commit).
+
+## 2026-12-26 — Preset revision 16: the Preset engine on the State engine (branch `preset-rev16-state`)
+
+- The Preset engine takes its state from `mors_play/chatstate.py` (the State engine) instead of the revision 15
+  model in `state.py`: `mors_play/presetstate.py` (new) builds the binding (the preset and the case's `books`), the
+  chat (its `start` and its history, greetings and user messages with commits) and the engine's level ("S2 within
+  window N" from `engine.state_window`); it gives the assembly its snapshot, the lore part (staged before evaluation,
+  read by block content and never by block `when`) and the write hook for `#set`. `mors_play/captext.py` (new) holds
+  the capture-text helpers that `commit.py` and `chatstate.py` share (it breaks an import cycle).
+- `preset.py`: State's static checks and lints for the preset's declarations and captures (`state.lint` among the
+  load diagnostics), the `state` root and `#set state.<key>.<name>`, the host functions `state_label`, `state_rank`,
+  `state_instructions`; K2 (a write that conforming refuses is skipped with `logic.type`, not staged, not recorded;
+  the template part records the value the block computed, the staged value is the conformed one); the profiles of
+  §13 (the object `requires.state`, a non-empty `uses` or `migrations`, reads of `state` count; a call of the three
+  functions does not); run-time diagnostics of block content are now flushed into the assembly's diagnostics (they
+  were dropped before; no revision 15 case had one); a template write's `state.denied` carries the block's id.
+  The Preset schema `$ref`s the State schema's `$defs`, so the validator registers `state-0.1.schema.json` under its
+  `$id` (`_preset_validator`); `tests/test_demo.py::test_preset_is_valid` does the same.
+- `commit.py`: the reply's captures (every source in capture order, the others listed with `ran: false`), its lore
+  part, recorded fallbacks and the state after come from the State engine; the trace records stay as they were.
+- `cases.py`: the comparator follows the revision 16 FORMAT (commit parts one by one with an absent part equal to an
+  empty one, `namespaces: {}` and `locked: []` equal to absent).
+- Data: `data/schemas/preset-0.1.schema.json` and `trace-0.3.schema.json` are the revision 16 schemas;
+  `data/lantern.case.json` (preset path kept as `lantern.preset.json`) and `data/lantern-turn.trace.json` gain the
+  `state.lint` (`unbounded`, `rumours`) load diagnostic, and `data/recorded-chat.trace.json` was regenerated (its
+  only change is that diagnostic in `run.diagnostics`). `tests/conftest.py`: 135 preset cases with `MORS_REPO`.
+- Result: 1243 passed with `MORS_REPO` pointing at a MORS checkout (every preset case, the twelve new ones included, the 81 State
+  cases, the traces, the demo and the app). With the vendored fixtures (revision 15, `tests/fixtures/mors`) 1129
+  pass and the seven cases that revision 16 gives an `unbounded` lint fail, with `test_lantern_must_pass`, until the
+  vendored copy is refreshed from a MORS checkout with revision 16.

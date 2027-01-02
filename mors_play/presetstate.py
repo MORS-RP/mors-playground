@@ -47,13 +47,16 @@ def messages_from(history):
                     "manual": deep_copy(s.get("manual") or []), "where": "/history/%d/swipes/%d" % (i, j)}
                    for j, s in enumerate(h["swipes"])]
             has = True
+            own = deep_copy(h.get("manual") or [])  # the message's own manual commits, of scope `message`
         else:
             sws = [{"content": h.get("content"), "raw": h.get("raw"), "commit": deep_copy(h.get("commit") or {}),
                     "manual": deep_copy(h.get("manual") or []), "where": "/history/%d" % i}]
             has = False
+            own = []
         role = h.get("role", "assistant")
         out.append({"id": h["id"], "role": role, "greeting": h.get("kind") == "greeting", "name": h.get("name"),
-                    "active": h.get("active", 0), "has_swipes": has, "swipes": sws})
+                    "active": h.get("active", 0), "has_swipes": has, "swipes": sws, "manual": own,
+                    "mwhere": "/history/%d/manual" % i})
     return out
 
 
@@ -127,7 +130,7 @@ class Host:
                                         sw["where"] + "/commit/template", m["id"])
             for k, v in (c.get("picks") or {}).items():
                 st.picks[k] = deep_copy(v)
-            self.chat.apply_manuals(st, sw.get("manual"), sw["where"] + "/manual", m["id"], ctx)
+            self.chat.apply_message_manuals(st, m, ctx)
         return st
 
     def view(self, st):

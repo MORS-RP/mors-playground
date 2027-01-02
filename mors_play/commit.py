@@ -120,7 +120,7 @@ def run_stage_transforms(P, effect, input_kind, text, on, troots, names, diags, 
 def _troots(H, st, opts, A, names):
     chat, state_root = H.roots(st.copy())
     return {"opt": opts, "chat": chat, "state": state_root, "global": A.roots["global"], "char": names["char"],
-            "user": names["user"], "_host_fns": H.chat.host_fns(H.P.state_doc)}
+            "user": names["user"], "_host_fns": H.chat.host_fns(H.P.state_doc, set(st.locked))}
 
 
 def _sdiags(ds):
@@ -261,7 +261,7 @@ def commit_reply(P, A, inp):
         if is_continue:
             tm = H.chat.msgs[target_idx]
             tsw = Chat.active(tm)
-            H.chat.apply_manuals(after, tsw.get("manual"), tsw["where"] + "/manual", tm["id"], rctx)
+            H.chat.apply_message_manuals(after, tm, rctx)
         diags.extend(_sdiags(rctx.diags))
         C.state_after = H.view(after)
         held_st = after

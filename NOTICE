@@ -18,20 +18,19 @@ The State engine (mors_play/chatstate.py, state_cases.py) was written for this e
 Files copied from the MORS repository, https://github.com/MORS-RP/mors
 (CC0 1.0, public domain dedication: schemas/, tests/ and examples/ in that repository):
 
-  At commit 63ad5bfc96ba04e96fca51baa3890043b6817783 (branch main, tag preview-2026-12):
+  At commit 91201a0b1ace506826d6b68a25ca4b99ead6d403 (branch main, 2026-12-28, after the tag preview-2026-12):
     data/schemas/preset-0.1.schema.json   <- schemas/preset/0.1/schema.json
     data/schemas/lore-0.1.schema.json     <- schemas/lore/0.1/schema.json
     data/lantern.preset.json              <- examples/preset/lantern.json
     tests/fixtures/mors/tests/lore/       <- tests/lore/ (83 Lore 0.1 and 16 Lore 0.2 cases and their books)
     tests/fixtures/mors/tests/preset/     <- tests/preset/ (135 Preset cases and their presets)
-    tests/fixtures/mors/tests/state/      <- tests/state/ (81 State cases and their documents)
+    tests/fixtures/mors/tests/state/      <- tests/state/ (94 State cases and their documents)
     data/schemas/state-0.1.schema.json    <- schemas/state/0.1/schema.json
     tests/fixtures/mors/tests/logic/      <- tests/logic/ (the MORS Logic table, 775 rows)
-    tests/fixtures/mors/tests/FORMAT.md   <- tests/FORMAT.md
-    tests/fixtures/mors/examples/         <- examples/preset/, examples/lore/
+    tests/fixtures/mors/tests/FORMAT.md   <- tests/FORMAT.md (and tests/README.md)
+    tests/fixtures/mors/examples/         <- examples/preset/, lore/, state/, chat/, trace/
 
-  At commit aba2f60211c8bc58e80ea600283bc4581061ed26 (branch trace-0.3, the Trace 0.3 draft):
-  At commit c7b9747 (branch main, Trace 0.3 merged):
+  At the same commit (Trace 0.3 is on main):
     data/schemas/trace-0.3.schema.json    <- schemas/trace/0.3/schema.json
     data/lantern-turn.trace.json          <- examples/trace/lantern-turn.json
     data/lantern.case.json                <- tests/preset/cases/lantern.case.json

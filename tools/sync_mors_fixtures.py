@@ -3,26 +3,38 @@
 
 Everything copied is CC0 1.0 in the MORS repository (schemas/, tests/, examples/).
 
-    python tools/sync_mors_fixtures.py /path/to/mors [MAIN_COMMIT] [TRACE_COMMIT]
+    python tools/sync_mors_fixtures.py /path/to/mors [COMMIT] [TAG]
 
-MAIN_COMMIT (default: the pin below) provides the Lore and Preset conformance cases, the preset
-and lore schemas and the Lantern preset. TRACE_COMMIT (default: the pin below) is the Trace 0.3
-draft (branch `trace-0.3`): its schema, the Lantern turn example and its version of the Lantern
-case (which adds `reply.id`). Files are read with `git show`, so the checkout's working tree is
-never touched.
+COMMIT (default: the checkout's origin/main; tests/fixtures/mors/PIN.json records the one used) provides everything: the Lore, Preset and State conformance cases and the
+Logic table with their documents, tests/FORMAT.md and tests/README.md, the examples the tests read, the
+preset, lore, state and trace schemas, the Lantern preset and case and the Lantern turn trace. The Trace 0.3
+draft is on main since preview-2026-12, so there is no separate trace commit any more. Files are read with
+`git show`, so the checkout's working tree is never touched. The vendored directories are replaced whole,
+so a file removed upstream goes here too.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 
-MAIN_COMMIT = "4fbbc5c80fc415edf68a163ff3ebceab78d0f847"
-TRACE_COMMIT = "aba2f60211c8bc58e80ea600283bc4581061ed26"
+TAG = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPACE = os.path.dirname(HERE)
 FIXTURES = os.path.join(SPACE, "tests", "fixtures", "mors")
 DATA = os.path.join(SPACE, "data")
+
+# directories mirrored whole, in the repository layout, so relative preset/book paths resolve
+TREES = ("tests/lore", "tests/preset", "tests/state", "tests/logic",
+         "examples/preset", "examples/lore", "examples/state", "examples/chat", "examples/trace")
+FILES = ("tests/FORMAT.md", "tests/README.md")
+SCHEMAS = {
+    "schemas/preset/0.1/schema.json": "preset-0.1.schema.json",
+    "schemas/lore/0.1/schema.json": "lore-0.1.schema.json",
+    "schemas/state/0.1/schema.json": "state-0.1.schema.json",
+    "schemas/trace/0.3/schema.json": "trace-0.3.schema.json",
+}
 
 
 def git(repo, *args):
@@ -42,34 +54,39 @@ def copy(repo, commit, path, dest):
 
 def main():
     repo = sys.argv[1]
-    main_c = sys.argv[2] if len(sys.argv) > 2 else MAIN_COMMIT
-    trace_c = sys.argv[3] if len(sys.argv) > 3 else TRACE_COMMIT
+    commit = sys.argv[2] if len(sys.argv) > 2 else "origin/main"
+    tag = sys.argv[3] if len(sys.argv) > 3 else TAG
+    commit = git(repo, "rev-parse", commit + "^{commit}").decode().strip()
     n = 0
-    # conformance fixtures keep their repository layout, so relative preset/book paths resolve
-    for prefix in ("tests/lore/", "tests/preset/", "examples/preset/", "examples/lore/"):
-        for p in ls(repo, main_c, prefix):
-            if p.endswith(".json"):
-                copy(repo, main_c, p, os.path.join(FIXTURES, p))
-                n += 1
-    copy(repo, main_c, "tests/FORMAT.md", os.path.join(FIXTURES, "tests", "FORMAT.md"))
+    for tree in TREES:
+        dest = os.path.join(FIXTURES, tree)
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        for p in ls(repo, commit, tree):
+            copy(repo, commit, p, os.path.join(FIXTURES, p))
+            n += 1
+    for p in FILES:
+        copy(repo, commit, p, os.path.join(FIXTURES, p))
+        n += 1
     # schemas and demo data used at run time
-    copy(repo, main_c, "schemas/preset/0.1/schema.json", os.path.join(DATA, "schemas", "preset-0.1.schema.json"))
-    copy(repo, main_c, "schemas/lore/0.1/schema.json", os.path.join(DATA, "schemas", "lore-0.1.schema.json"))
-    copy(repo, trace_c, "schemas/trace/0.3/schema.json", os.path.join(DATA, "schemas", "trace-0.3.schema.json"))
-    copy(repo, main_c, "examples/preset/lantern.json", os.path.join(DATA, "lantern.preset.json"))
-    copy(repo, trace_c, "tests/preset/cases/lantern.case.json", os.path.join(DATA, "lantern.case.json"))
+    for src, name in SCHEMAS.items():
+        copy(repo, commit, src, os.path.join(DATA, "schemas", name))
+    copy(repo, commit, "examples/preset/lantern.json", os.path.join(DATA, "lantern.preset.json"))
+    copy(repo, commit, "tests/preset/cases/lantern.case.json", os.path.join(DATA, "lantern.case.json"))
     # in the Space the case sits next to its preset
     p = os.path.join(DATA, "lantern.case.json")
     with open(p, encoding="utf-8") as f:
         text = f.read()
     with open(p, "w", encoding="utf-8") as f:
         f.write(text.replace('"../../../examples/preset/lantern.json"', '"lantern.preset.json"'))
-    copy(repo, trace_c, "examples/trace/lantern-turn.json", os.path.join(DATA, "lantern-turn.trace.json"))
+    copy(repo, commit, "examples/trace/lantern-turn.json", os.path.join(DATA, "lantern-turn.trace.json"))
+    pin = {"repository": "https://github.com/MORS-RP/mors", "main": commit, "licence": "CC0-1.0"}
+    if tag:
+        pin["tag"] = tag
     with open(os.path.join(FIXTURES, "PIN.json"), "w", encoding="utf-8") as f:
-        json.dump({"repository": "https://github.com/MORS-RP/mors", "main": main_c, "trace-0.3": trace_c,
-                   "licence": "CC0-1.0"}, f, indent=2)
+        json.dump(pin, f, indent=2)
         f.write("\n")
-    print("copied %d fixture files plus schemas and demo data" % n)
+    print("copied %d fixture files at %s plus schemas and demo data" % (n, commit[:7]))
 
 
 if __name__ == "__main__":

@@ -379,8 +379,24 @@ def load_case(path):
         else:
             with open(os.path.join(base, src["path"]), encoding="utf-8") as f:
                 book = json.load(f)
-        books.append({"binding": b["binding"], "rank": b.get("rank", 0), "kind": b.get("kind"), "book": book})
+        books.append({"binding": b["binding"], "rank": b.get("rank"), "kind": b.get("kind"), "book": book})
     return case, books
+
+
+KIND_ORDER = {"chat": 0, "persona": 1, "character": 2, "card": 2, "global": 3}
+
+
+def ranked(books):
+    """§6.5 (revision 10): books without an explicit rank take as their rank their position in the usual order
+    (kind: chat, persona, character, global; then the order bound) among all bound books, counted from 0; explicit
+    ranks stay as given. Books of equal rank are ordered by binding id (code point order)."""
+    usual = sorted(range(len(books)), key=lambda i: (KIND_ORDER.get(books[i].get("kind"), 4), i))
+    pos = {i: n for n, i in enumerate(usual)}
+    out = []
+    for i, b in enumerate(books):
+        r = b.get("rank")
+        out.append(dict(b, rank=r if isinstance(r, int) and not isinstance(r, bool) else pos[i]))
+    return sorted(out, key=lambda b: (b["rank"], b["binding"]))
 
 
 def evaluate(case, books):
@@ -405,7 +421,7 @@ def evaluate(case, books):
     # ---- build entries
     entries = []
     noid = []  # entries without a usable id: no ref and no decision, but static checks, lints and group membership (L3-13)
-    for bi, b in enumerate(sorted(books, key=lambda x: x["rank"])):
+    for bi, b in enumerate(ranked(books)):
         book = b["book"]
         # §3.1: a book that fails the schema outside `entries` is invalid as a whole and not bound; it gets one
         # `reserved_name` too if it holds a reserved name anywhere, its entries included (§3.2), and its entries

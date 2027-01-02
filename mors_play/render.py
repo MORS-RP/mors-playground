@@ -338,13 +338,21 @@ def state_tab(turn, ctx):
                 val = (" " + show_value(op["value"])) if "value" in op else ""
                 who.setdefault(var, []).append("capture <b>%s</b>: %s%s" % (esc(cap["id"]), esc(op["op"]), val))
     names = list(before) + [k for k in (after or {}) if k not in before]
+    # MORS State §10.4 "Showing locks": a lock next to its value, and a note when a lock stopped a write
+    locked = list((c or {}).get("state_after", {}).get("locked") or []) if c else []
+    locked = locked or list((a.get("snapshot") or {}).get("locked") or [])
     rows = []
     for n in names:
         b = before.get(n)
         af = (after or {}).get(n) if after is not None else None
         changed = after is not None and json.dumps(b, sort_keys=True) != json.dumps(af, sort_keys=True)
-        rows.append('<tr class="%s"><td><code>chat.%s</code></td><td>%s</td><td>%s</td><td>%s</td></tr>' % (
-            "changed" if changed else "", esc(n), show_value(b), show_value(af) if after is not None else "–",
+        mine = [p for p in locked if p == "chat." + n or p.startswith("chat.%s[" % n)]
+        lock = (' <span class="lock" title="locked by the user: %s">🔒 %s</span>' % (
+            esc(", ".join(mine)), "locked" if mine == ["chat." + n] else "%d locked key%s" % (
+                len(mine), "" if len(mine) == 1 else "s"))) if mine else ""
+        rows.append('<tr class="%s"><td><code>chat.%s</code>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>' % (
+            "changed" if changed else "", esc(n), lock, show_value(b),
+            show_value(af) if after is not None else "–",
             "<br>".join(who.get(n, [])) or '<span class="muted">nobody</span>'))
     table = ('<table class="state"><tr><th>variable</th><th>before</th><th>after</th><th>who wrote it</th></tr>%s'
              '</table>' % "".join(rows))
@@ -361,6 +369,20 @@ def state_tab(turn, ctx):
     draws = ["draw %d: <code>%s</code> in block <b>%s</b> gave %s (u = %.4f)" % (
         d["index"], esc(d["fn"]), esc(d["block"]), show_value(d["result"]), d["u"]) for d in a.get("draws") or []]
     out = table
+    stopped = [d for d in ((c or {}).get("diagnostics") or []) + (a.get("diagnostics") or [])
+               if d.get("code") == "state.locked"]
+    if stopped:
+        out += "<h4>Writes a lock stopped</h4><ul class='why'>%s</ul>" % "".join(
+            "<li>🔒 %s by <b>%s</b> to <code>%s</code>%s was skipped: the user locked it</li>" % (
+                "a write", esc(str((d.get("data") or {}).get("writer") or d.get("id") or "?")),
+                esc(str((d.get("data") or {}).get("var") or "?")),
+                (" (it would change <code>%s</code>)" % esc(d["data"]["lock"])) if (d.get("data") or {}).get("lock")
+                else "") for d in stopped)
+    if locked or stopped:
+        out += ("<p class='muted'>Locks and manual changes are the user's (MORS State §10.2, §10.4). A change of "
+                "scope <code>message</code> holds on every swipe of its message; one of scope <code>swipe</code> only "
+                "on the swipe that was shown. This demo records neither; it shows them when a trace carries "
+                "them.</p>")
     out += "<h4>Picks</h4>" + ("<ul class='why'>%s</ul>" % "".join("<li>%s</li>" % x for x in pk) if pk else
                                "<p class='muted'>No picks this turn.</p>")
     out += "<p class='muted'>Pick map before: %s · after: %s</p>" % (show_value(picks_b), show_value(picks_a))

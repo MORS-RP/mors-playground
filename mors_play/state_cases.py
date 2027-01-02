@@ -8,7 +8,7 @@ import copy
 import json
 import os
 
-from .chatstate import Binding, Chat, Ctx, Doc, json_eq
+from .chatstate import Binding, Chat, Ctx, Doc, is_message_scope, json_eq, manual_seq
 from .util import deep_copy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -82,14 +82,28 @@ def messages_from(history):
                     "card_greeting": s.get("card_greeting", h.get("card_greeting")),
                     "where": "/history/%d/swipes/%d" % (i, j)} for j, s in enumerate(h["swipes"])]
             has = True
+            own = deep_copy(h.get("manual") or [])  # the message's own manual commits, of scope `message` (FORMAT)
         else:
             sws = [{"content": h.get("content"), "raw": h.get("raw"), "commit": deep_copy(h.get("commit") or {}),
                     "manual": deep_copy(h.get("manual") or []), "card_greeting": h.get("card_greeting"),
                     "where": "/history/%d" % i}]
             has = False
+            own = []  # a message without swipes keeps every manual commit on its one version (chatstate.manual_seq)
         out.append({"id": h["id"], "role": h["role"], "greeting": h.get("kind") == "greeting", "name": h.get("name"),
-                    "active": h.get("active", 0), "has_swipes": has, "swipes": sws})
+                    "active": h.get("active", 0), "has_swipes": has, "swipes": sws, "manual": own,
+                    "mwhere": "/history/%d/manual" % i})
     return out
+
+
+def path_item(chat, m):
+    """A path item (FORMAT): for its active swipe `commit`, `manual` and `stored`; `message_manual`, the message's own
+    manual commits of scope `message`. A message without swipes has one version, which holds every manual commit."""
+    seq = [mc for _, mc in manual_seq(m)]
+    own = [mc for mc in seq if is_message_scope(mc)]
+    sw = chat.active(m)
+    return {"id": m["id"], "active": m.get("active", 0), "commit": deep_copy(sw.get("commit")),
+            "manual": deep_copy(seq if not m.get("has_swipes") else [mc for mc in seq if not is_message_scope(mc)]),
+            "message_manual": deep_copy(own), "stored": sw.get("content")}
 
 
 def _dedupe(diags):
@@ -185,9 +199,7 @@ def run_state_case(case):
         res["stored"] = sw.get("content")
     elif no_commit:
         res["commit"] = None
-    res["path"] = [{"id": m["id"], "active": m.get("active", 0), "commit": deep_copy(chat.active(m).get("commit")),
-                    "manual": deep_copy(chat.active(m).get("manual") or []), "stored": chat.active(m).get("content")}
-                   for m in chat.msgs]
+    res["path"] = [path_item(chat, m) for m in chat.msgs]
     res["start"] = deep_copy(chat.start)
     res["diagnostics"] = _dedupe(diags + chat.diags + replay.diags)
     res["_chat"] = chat
@@ -276,6 +288,8 @@ def path_eq(exp, got):
         if "commit" in e and not commit_eq(e["commit"], g.get("commit")):
             return False
         if "manual" in e and not manual_eq(e["manual"], g.get("manual")):
+            return False
+        if "message_manual" in e and not manual_eq(e["message_manual"], g.get("message_manual")):
             return False
         if "stored" in e and e["stored"] != g.get("stored"):
             return False

@@ -785,6 +785,7 @@
         "budget": {
           "type": "object",
           "required": [
+            "limit",
             "used",
             "overflowed"
           ],
@@ -1164,6 +1165,8 @@
             "manual_not_requested",
             "unsupported_condition",
             "routed",
+            "max_activations",
+            "state_condition",
             "no_key_match",
             "secondary_logic",
             "regex_error",
@@ -1448,7 +1451,9 @@
                   "greeting",
                   "manual_not_requested",
                   "unsupported_condition",
-                  "routed"
+                  "routed",
+                  "max_activations",
+                  "state_condition"
                 ]
               }
             },
@@ -1908,9 +1913,9 @@
           "uniqueItems": true,
           "items": {
             "type": "string",
-            "pattern": "^(chat|state\\.[a-z][a-z0-9_]{0,63})\\.[A-Za-z0-9_]+$"
+            "pattern": "^(chat|state\\.[a-z][a-z0-9_]{0,63})\\.[A-Za-z0-9_]+(\\.[A-Za-z0-9_]{1,64}|\\[\"([^\"\\\\]|\\\\.)+\"\\]|\\[\\?\\])*$"
           },
-          "description": "The locked variables (State §10.4), each a path without key segments, in ascending order of UTF-16 code units; absent: none. [] equals an absent locked (spec §6.3)."
+          "description": "The lock paths (State §10.4): variables, or key paths into maps under them, in ascending order of UTF-16 code units; a bracket segment is [?] when redacted (spec §3.7); absent: none. [] equals an absent locked (spec §6.3)."
         },
         "agents": {
           "type": "object",
@@ -3840,6 +3845,13 @@
         },
         "picks": {
           "type": "object"
+        },
+        "scope": {
+          "enum": [
+            "message",
+            "swipe"
+          ],
+          "description": "State §10.2: absent means swipe."
         }
       }
     },
@@ -3964,6 +3976,13 @@
               },
               "minItems": 1
             },
+            "scope": {
+              "enum": [
+                "message",
+                "swipe"
+              ],
+              "description": "The manual commit's scope (State §10.2); absent means swipe. An input (§6.1)."
+            },
             "before": {
               "type": "object",
               "description": "Keyed by path (chat.mood, state.reach.crossed): each written variable's whole value before; a key without a dot, as traces before Preset revision 16 write it, is the name of a chat variable (spec §2.7)."
@@ -4022,6 +4041,44 @@
             "stored": {
               "$ref": "#/$defs/Text"
             },
+            "captures": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/CaptureRecord"
+              },
+              "description": "The records of the re-read captures (State §10.1), when any ran; with `commit`."
+            },
+            "commit": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "before",
+                "after"
+              ],
+              "description": "The message's commit before and after the re-read (State §10.1); with `captures`.",
+              "properties": {
+                "before": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/Commit"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "after": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/Commit"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
             "reads": {
               "type": "array",
               "items": {
@@ -4058,6 +4115,14 @@
             "info": {
               "$ref": "#/$defs/Info"
             }
+          },
+          "dependentRequired": {
+            "captures": [
+              "commit"
+            ],
+            "commit": [
+              "captures"
+            ]
           }
         },
         {

@@ -49,9 +49,14 @@ def shape(messages):
     """Canonical MORS messages -> (chat-template messages, prefill text or None). Outside MORS (Preset §2)."""
     msgs = [dict(role=m["role"], content=m["content"]) for m in messages]
     prefill = None
-    if msgs and msgs[-1]["role"] == "assistant" and len(msgs) > 1:
-        prefill = msgs[-1]["content"]
-        msgs = msgs[:-1]
+    # the trailing assistant messages are the prefill (Preset 8.1); sent as one message, they are joined with a blank
+    # line (revision 17): on a continue with a prefill block, the block's text, a blank line, then the partial text
+    k = len(msgs)
+    while k > 1 and msgs[k - 1]["role"] == "assistant":
+        k -= 1
+    if k < len(msgs) and msgs[k - 1]["role"] != "assistant":
+        prefill = "\n\n".join(m["content"] for m in msgs[k:])
+        msgs = msgs[:k]
     system_parts = []
     i = 0
     while i < len(msgs) and msgs[i]["role"] == "system":

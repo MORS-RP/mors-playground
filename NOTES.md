@@ -1,22 +1,25 @@
 # MORS Playground: notes (v1)
 
-Status on 2026-12-25 (MORS Logic 0.1 revision 2, Preset 0.1 revision 15, Lore 0.1 revision 7, and the MORS State 0.1
-draft). Run the tests with `cd space && ../.venv/bin/python -m pytest -q` against the vendored fixtures (1137 passed,
-2 skipped, ~25 s: the vendored copy has no State cases yet), or with `MORS_REPO=/path/to/mors` against a MORS
-checkout (the same at MORS main `ae93cd0`; 1219 passed on the `state-0.1` branch, which adds the 81 State cases).
-The case-count tests expect the vendored pin (`tests/fixtures/mors/PIN.json`) or, with `MORS_REPO`, the counts in
-`tests/conftest.py` (`MORS_EXPECT_COUNTS=lore=…,preset=…,logic=…,state=…` overrides).
+Status on 2026-12-28 (MORS Logic 0.1 revision 3, Preset 0.1 revision 19, Lore 0.1 revision 10, the MORS State 0.1
+draft of 2026-12-28 and the Trace 0.3 draft). The vendored MORS files (`tests/fixtures/mors`, `data/schemas`) are
+pinned at MORS main `91201a0` (`tests/fixtures/mors/PIN.json`; `tools/sync_mors_fixtures.py /path/to/mors 91201a0`
+refreshes them). Run the tests with `.venv/bin/python -m pytest -q`: 1267 passed (~30 s), the same with
+`MORS_REPO=/path/to/mors` at that commit. The case-count tests expect the counts in `tests/conftest.py`
+(`MORS_EXPECT_COUNTS=lore=…,preset=…,logic=…,state=…` overrides). The sections below are in date order; the last one
+says what changed for the State review of 2026-12-28.
 
 ## Conformance
 
-At MORS main `e9c533a` (`MORS_REPO`); the vendored copy is older (Lore 70, Preset 89, Logic 646, all passing).
+The table below was written at MORS main `e9c533a`; at `91201a0` the suites are Lore 83, Preset 135, Logic 775 and
+State 94, all passing.
 
 | Suite | Result | Test |
 |---|---|---|
 | MORS Lore 0.1, 81 cases (`tests/lore/cases`) | **81/81** | `tests/test_lore_cases.py` (a port of the editor's comparator) |
 | MORS Preset 0.1, 105 cases (`tests/preset/cases`) | **105/105** (`lantern` included) | `tests/test_preset_cases.py` |
 | MORS Logic table, 775 rows (`tests/logic/logic-cases.json`, Logic 0.1 revision 2) | **775/775** (the 16 `reads` rows included) | `tests/test_logic_table.py` (the FORMAT `mors.logic.cases` fixture and comparison rules) |
-| MORS State 0.1 draft, 81 cases (`tests/state/cases`, branch `state-0.1`) | **81/81**, no case changed, none expected to fail (one engine fix for the eleven readings, below) | `tests/test_state_cases.py` (FORMAT `mors.state.case`; skipped where the directory is absent) |
+| MORS State 0.1 draft, 94 cases (`tests/state/cases`, MORS main `91201a0`) | **94/94**, none expected to fail (the 13 cases of 2026-12-26 and 2026-12-28 and the changed `state-owner-agents-01` included) | `tests/test_state_cases.py` (FORMAT `mors.state.case`; skipped where the directory is absent) |
+| State rules no case covers yet | the lock host functions, `on_edit`, `seed`, an export with scope `message`, a rename with key-path locks, Lore revision 10 ranks, the prefill join, the State tab's locks | `tests/test_state_rules.py` |
 | Trace 0.3 draft schema | every produced trace valid: the 105 case traces, the recorded chat, live, regenerate and preview traces | `tests/test_trace.py`, `tests/test_demo.py` |
 | Lantern turn vs `examples/trace/lantern-turn.json` | **equal** on every decision member (§6.1): options, snapshot, blocks, messages (role, content, origin), reads, writes, draws, picks, staged, removed, transforms, unmatched, when_false, diagnostics; captures, stripped, commit, state_after, stored, display, commit reads and transform records. Inputs equal too, including the `sha256` digests of the preset and of every case input (so the RFC 8785 code agrees). | `tests/test_trace.py` |
 
@@ -332,3 +335,79 @@ tools/               sync_mors_fixtures.py, build_recorded_chat.py, preset_repor
   cases, the traces, the demo and the app). With the vendored fixtures (revision 15, `tests/fixtures/mors`) 1129
   pass and the seven cases that revision 16 gives an `unbounded` lint fail, with `test_lantern_must_pass`, until the
   vendored copy is refreshed from a MORS checkout with revision 16.
+
+## 2026-12-28 — MORS State 0.1: key-path locks, agent parts, names, re-reading on edit, manual scope (MORS main `91201a0`)
+
+The vendored fixtures moved from `63ad5bf` (`preview-2026-12`) to MORS main `91201a0` (PR #22, PR #23 and the Agents
+drafts). `tools/sync_mors_fixtures.py` now mirrors what is vendored (the `tests/` and `examples/` trees whole, the four
+schemas, the Lantern files; Trace 0.3 is on main, so there is no trace commit any more). Before: 1243 passed at the old
+pin, and 10 of the 94 State cases failed against the new one. After: 1267 passed (1256 of them the vendored
+conformance suites and the demo, 11 new tests in `tests/test_state_rules.py`).
+
+- **Locks on key paths** (State §10.4, §5.2 steps 1, 2 and 5, §3.7; Preset revision 18 §7.5, §13). `chatstate.py`: a
+  `lock` or `unlock` takes a key path into maps (keys normalised; a step through a type that is not `map` or `any`
+  fails with `path`), each path switched on its own; `locked` holds the lock paths in bracket form. An operation of
+  the story's writers at or under a lock is skipped (step 2); one above a lock is skipped only when its conformed value
+  would change the locked value or the key's presence (step 5, `state.locked` with `data.lock`). §11.3 moves and drops
+  key-path locks with their variable. `state_locked(path, key…)` and `state_unlocked_keys(path, key…)` are host
+  functions in `chatstate.py` (`lock_host_fns`) and in the Preset's load checks (`preset.py`); each call records a read
+  of the variable; a call makes a preset use the State profile (§13).
+- **Agent parts** (State §5.3, §5.4, §8.1): an agent part applies and replays operation by operation; an operation
+  that fails is skipped alone and left out of the recorded part, one that a lock stops is recorded; a part with
+  `seed: true` conforms with no base, so `max_step` does not hold it back (`state-owner-agents-01` changed upstream).
+- **Names that grow** (State §5.5): a map with `names` resolves a key of the story's writers by key, then nickname,
+  then prefix (either way, followed by MORS Logic whitespace), never guessing; `state.name` (info) when an operation
+  is made, with `by`, `to` or `candidates` (§14). Manual commits, folds, seeds, migrations and imports use keys as
+  written. Replay resolves again at the same point of the history.
+- **Re-reading on edit** (State §10.1, §6.1, §3.5): at S2 an `edit` runs the message's re-read captures (`strip:
+  false`, `on_edit` not false) over the edited text against its baseline and the parts before the capture part, and
+  replaces only their records and `capture_errors` items, in capture order; nothing is stripped, and an edit that
+  changes no result leaves the commit as it was. `on_edit` on a capture whose `strip` is not false is the static
+  error `on_edit` (and disables the capture).
+- **Manual commits have a scope** (State §10.2, §8.1 step 5, §12.1; Preset revision 19 §9.7; FORMAT `message_manual`
+  and the `manual` step's `scope`): a commit of scope `message` holds on every swipe of its message and replays before
+  the active swipe's own. `chatstate.manual_seq` gives a message's manual commits in that order with exact record
+  pointers: a message with swipes keeps its own in `manual`; a message without swipes keeps them all on its one
+  version, where they stay when it gets its first alternative. The export puts the `message` ones on the log message
+  (§12.1) and the import takes them back. A fold is a manual commit of scope `swipe`, written without `scope` (absent
+  means `swipe`). `state.py` (the Preset §9 replay of the live chat) replays in the same order.
+- **Round 6** (in the same range of MORS commits, Preset revision 17, Lore revision 10, Trace 0.3): the card's
+  description, personality, scenario, system prompt and post-history instructions are trimmed before name
+  substitution (Preset §6.4); merge by key compares keys as JSON values, whatever the order of map members (§9.4);
+  two keys of a structured capture value that expand to the same text fail with `key_collision` (State §6.3); a book
+  without a rank takes its position in the usual order when other books have one, and equal ranks are ordered by
+  binding id (Lore §6.5; `lore.ranked`); `run.settings.budget` is `{}` without a lore budget (Trace §3.4; the
+  golden trace changed only there); the model adapter joins a multi-message prefill with a blank line (Preset §8.1).
+- **The app**: the State tab shows a lock next to a locked variable (or the number of locked keys under it) and lists
+  the writes a lock stopped (State §10.4, "Showing locks"), with a line on manual scope. The demo itself makes no
+  manual commits and no locks, so this shows only when a trace carries them. The Hugging Face Space is not updated.
+- **Not done**: Trace events are still not recorded (`events` is not claimed), so the Trace 0.3 additions for `manual`
+  (`scope`) and `edit` (`captures`, `commit`) events and `state.name` placement have no producer here; the schemas
+  are vendored. Agents 0.1/0.2 are out of scope. The display sanitiser (`render.py`) is a strict allowlist that
+  escapes every other tag as text: nothing active gets through, but Preset revision 17 §11.4 says to remove `script`,
+  frames, forms and the like (escaping shows their text) and that `style` SHOULD be kept (it is escaped here).
+
+Readings where the text leaves a choice (none changes a case expectation; questions for the editors):
+
+1. **An agent part none of whose operations applied** (State §5.3, §7.1): the text says a failed operation "is not
+   recorded in the agent part", not whether a part left empty is recorded. The engine leaves it out (a part that was
+   given no operations is kept).
+2. **`state_unlocked_keys` on a value that is not a map** (State §3.7): the text gives `[]` for an absent or `null`
+   map and `null` with `logic.type` for a key that is not a string or a path through a type that is not `map`/`any`,
+   but not the case of an `any` place holding a text or a list. The engine gives `null` with `logic.type`.
+3. **`state_unlocked_keys` and deeper locks** (State §3.7): "without the keys whose entry is a lock path" is read
+   literally: a lock on `notes["n7"].text` does not remove `n7` from the list (`state_locked('…notes', 'n7')` is
+   still false there, since only locks at or above a key path count).
+4. **A `delete` of a map with `names`** (State §5.2, §5.5): §5.2 step 1 resolves key segments; the `delete` row
+   normalises its `value` "as in step 1", and §5.5 step 4 says a new key "deletes nothing". The engine resolves a
+   `delete`'s key as a name too (with `state.name`).
+5. **FORMAT path items for a message without swipes** (tests/FORMAT.md `path`): `message_manual` is defined "for a
+   message with swipes". For a message without swipes the runner reports every manual commit in `manual` (as the chat
+   file holds them, scope `message` first) and the `message` ones also in `message_manual`.
+6. **Re-reading at S1** (State §10.1): "an engine at S2 runs the message's re-read captures". The engine re-reads only
+   at S2 (and S2 within a window); at S1 and S0 an edit changes no commit.
+7. **A `manual` step with a scope on an empty path** (State §10.2, FORMAT): the commit goes to the chat's start and
+   its `scope` is dropped ("without a scope").
+8. **Lore §6.5 and a binding without `kind`**: the usual order names four kinds; a binding without one is placed
+   after them, in the order bound.
+

@@ -214,7 +214,7 @@ class Session:
         books = [{"binding": "sallow", "name": book["book"]["name"], "scope": "chat",
                   "entries": len(book["entries"]), "digest": digest(book)}]
         settings = {"state_level": self.state_level, "allow_overrides": True, "context_limit": self.context_limit,
-                    "window": self.model.get("context"), "budget": None}
+                    "window": self.model.get("context"), "budget": {}}  # Trace 0.3 §3.4: {} without a lore budget, never null
         start = self.turns[0]["A"].start_state if self.turns else {"chat": {}, "picks": {}}
         inputs = {"card": digest(self.demo.card), "persona": digest(self.demo.persona),
                   "chat": digest(self.history)}

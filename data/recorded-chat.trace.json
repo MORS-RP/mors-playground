@@ -57,7 +57,7 @@
    "allow_overrides": true,
    "context_limit": 6000,
    "window": 8192,
-   "budget": null
+   "budget": {}
   },
   "includes_text": true,
   "includes_titles": true,

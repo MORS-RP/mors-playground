@@ -351,11 +351,14 @@ def state_host_funcs(P):
             elif name == "state_rank" and r[1] is not None and not (
                     chatstate.type_of(r[1]) == "text" and r[1].get("enum") and r[1].get("ordered") is True):
                 parser.semantic(a0.pos, "%r is not an ordered enum" % a0.a, "state_rank_path")
-            elif name == "state_instructions" and r[2]:
-                parser.semantic(a0.pos, "%r does not name a variable" % a0.a, "state_instructions_path")
+            elif name in ("state_instructions", "state_locked", "state_unlocked_keys") and r[2]:
+                parser.semantic(a0.pos, "%r does not name a variable" % a0.a, "%s_path" % name)
         return f
+    # revision 18: `state_locked` and `state_unlocked_keys` read the locks (State §3.7)
     return {"state_label": (2, 2, check("state_label")), "state_rank": (2, 2, check("state_rank")),
-            "state_instructions": (1, 1, check("state_instructions"))}
+            "state_instructions": (1, 1, check("state_instructions")),
+            "state_locked": (1, None, check("state_locked")),
+            "state_unlocked_keys": (1, None, check("state_unlocked_keys"))}
 
 
 def state_check(P, kind, **kw):
@@ -441,7 +444,7 @@ def _static_checks(P):
         if dpath.startswith("/captures/"):
             # regex, portability and `when` are checked with the captures below (§9.4, §10.4); State's target checks
             # disable a capture (State §3.5)
-            if (d.get("data") or {}).get("check") in ("capture_var", "bracket_target"):
+            if (d.get("data") or {}).get("check") in ("capture_var", "bracket_target", "on_edit"):
                 D.append(diag(d["code"], d["level"], "a capture target: %s" % d["data"]["check"], id=d.get("id"),
                               path=dpath, data=d.get("data")))
                 state_bad_captures.add(int(dpath.split("/")[2]))
@@ -646,7 +649,7 @@ def _static_checks(P):
     for cd in P.captures:
         path = "/captures/%d" % cd.idx
         if cd.idx in state_bad_captures:
-            cd.valid = False  # capture_var or bracket_target (State §3.5), reported above
+            cd.valid = False  # capture_var, bracket_target or on_edit (State §3.5), reported above
         for j, op in enumerate(cd.ops):
             try:
                 ns, name, segs, _ = chatstate.parse_path(op.get("var"), templates=True)
@@ -811,10 +814,13 @@ def _number_ok(v, od):
 def _reads_state_root(s):
     """Whether a template or expression reads or writes the `state` root (`state.<key>`), as opposed to calling a State
     host function, whose path argument is a string (§13: a call of `state_label`, `state_rank` or
-    `state_instructions` is not a use)."""
+    `state_instructions` is not a use). A call of `state_locked` or `state_unlocked_keys` reads state and is a use
+    (revision 18)."""
     import re
     # drop string literals so 'state.reach.river' inside a call does not count
     bare = re.sub(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"", "''", s)
+    if re.search(r"(?<![A-Za-z0-9_.])state_(?:locked|unlocked_keys)\s*\(", bare):
+        return True
     return re.search(r"(?<![A-Za-z0-9_.])state\s*[.\[]", bare) is not None
 
 
@@ -1082,7 +1088,12 @@ def assemble(P, inp):
     engine = inp.get("engine") or {}
     state_level = engine.get("state_level", "S2")
     allow_overrides = engine.get("allow_overrides", True) is not False
-    card = inp.get("card") or {}
+    card = dict(inp.get("card") or {})
+    # revision 17 (6.4): the text members of the `card` root are trimmed before name substitution, as SillyTavern
+    # does; not the depth prompt (6.2: whitespace is text), the persona's description, examples or lore text
+    for f_ in ("description", "personality", "scenario", "system_prompt", "post_history_instructions"):
+        if isinstance(card.get(f_), str):
+            card[f_] = js_trim(card[f_])
     persona = inp.get("persona") or {}
     names = {"char": card.get("name", ""), "user": persona.get("name", "")}
     gen = inp.get("gen") or {}
@@ -1214,10 +1225,10 @@ def assemble(P, inp):
         H.chat.replay_one_by_one(work_st, c_.get("template"), "preset", P.state_doc, base_st, scratch, "", tm_["id"])
         for k_, v_ in (c_.get("picks") or {}).items():
             work_st.picks[k_] = deep_copy(v_)
-        H.chat.apply_manuals(work_st, sw_.get("manual"), "", tm_["id"], scratch)
+        H.chat.apply_message_manuals(work_st, tm_, scratch)
     working_chat, working_state = H.roots(work_st)
     picks_map = deep_copy(work_st.picks)
-    host_fns = H.chat.host_fns(P.state_doc)
+    host_fns = H.chat.host_fns(P.state_doc, lambda: work_st.locked)
     roots = {
         "opt": opts, "turn": turn_vars, "chat": working_chat, "state": working_state, "global": inp.get("global") or {},
         "char": names["char"], "user": names["user"],

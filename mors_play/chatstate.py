@@ -28,7 +28,7 @@ from . import jsregex, logic, transforms
 from .captext import convert_as, strip_and_tidy
 from .logic import Check, Evaluator, Limit, Unit, as_number, is_num, truthy, values_equal
 from .state import OpError, deep_merge, json_patch
-from .util import deep_copy, jcs, js_trim, norm_num
+from .util import JS_WS, deep_copy, jcs, js_trim, norm_num
 
 ID_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 SEG_RE = re.compile(r"[A-Za-z0-9_]{1,64}\Z")
@@ -550,9 +550,14 @@ class Doc:
             cd.matches = c.get("matches", "all")
             cd.ops = c.get("ops") or []
             cd.strip = c.get("strip", True) is not False
+            # §10.1: a capture whose tags stay in the text is re-read on an edit unless `on_edit` is false
+            cd.reread = not cd.strip and c.get("on_edit", True) is not False
             cd.when = None
             cd.valid = True
             cp = "%s/captures/%d" % (P, i)
+            if "on_edit" in c and c.get("strip", True) is not False:
+                invalid("on_edit", cp + "/on_edit", cd.id)  # §3.5, §6.1
+                cd.valid = False
             try:
                 prob = jsregex.portable_problem(cd.pattern, cd.flags)
             except Exception:
@@ -917,6 +922,167 @@ class Ctx:
         self.mig_seen = mig_seen if mig_seen is not None else set()
 
 
+def _lookup(v, keys):
+    """(present, value) at `keys` under `v`; a value in the way that is not a map holds nothing (§5.2 step 5)."""
+    for k in keys:
+        if not isinstance(v, dict) or k not in v:
+            return False, None
+        v = v[k]
+    return True, v
+
+
+_LOCK_CACHE = {}
+
+
+def lock_parts(p):
+    """A lock path (§10.4) -> (namespace, variable, keys), or None when it does not parse."""
+    r = _LOCK_CACHE.get(p)
+    if r is None:
+        try:
+            ns, name, segs, _ = parse_path(p)
+            r = (ns, name, tuple(k for _, k in segs))
+        except OpError:
+            r = False
+        if len(_LOCK_CACHE) < 100000:
+            _LOCK_CACHE[p] = r
+    return r or None
+
+
+def locks_of(locked, ns, name):
+    """The lock paths on one variable: [(lock path, keys)], in the order `locked` uses (§12.1)."""
+    out = []
+    for p in sorted(locked, key=u16_key):
+        r = lock_parts(p)
+        if r is not None and r[0] == ns and r[1] == name:
+            out.append((p, r[2]))
+    return out
+
+
+def is_locked_at(locked, ns, name, keys):
+    """§3.7 `state_locked`, §5.2 step 2: the variable, a key path between it and `keys`, or `keys` itself is a lock
+    path."""
+    keys = tuple(keys)
+    return any(lk == keys[:len(lk)] for _, lk in locks_of(locked, ns, name))
+
+
+def resolve_name(T, M, k):
+    """§5.5: the normalised key `k` of a map of type T with `names`, resolved against its value M ->
+    (key, by, to_or_candidates); `by` is None for a key of M or a new key that nothing fitted."""
+    if not isinstance(M, dict) or not isinstance(k, str):
+        return k, None, None
+    if k in M:  # 1. key
+        return k, None, None
+    n = (T.get("names") or {}).get("nicknames")
+    if n is not None:  # 2. nickname
+        found = [K for K, v in M.items() if isinstance(v, dict) and isinstance(v.get(n), list)
+                 and any(isinstance(t, str) and norm_key(T, t) == k for t in v[n])]
+        if len(found) == 1:
+            return found[0], "nickname", found[0]
+        if len(found) > 1:
+            return k, "ambiguous", sorted(found, key=u16_key)
+
+    def prefix(a, b):  # `a` starts with `b` followed by whitespace (MORS Logic §2)
+        return len(a) > len(b) and a.startswith(b) and a[len(b)] in JS_WS
+
+    found = [K for K in M if isinstance(K, str) and (prefix(K, k) or prefix(k, K))]  # 3. prefix
+    if len(found) == 1:
+        return found[0], "prefix", found[0]
+    if len(found) > 1:
+        return k, "ambiguous", sorted(found, key=u16_key)
+    return k, None, None  # 4. new
+
+
+def is_message_scope(mc):
+    return isinstance(mc, dict) and mc.get("scope") == "message"
+
+
+def manual_seq(m, swipe=None):
+    """§10.2, §8.1 step 5: a message's manual commits in replay order, as [(record pointer, manual commit)]: those of
+    scope `message` in the order made, then the active swipe's (scope `swipe`, or none) in the order made.
+
+    A message's own commits of scope `message` are in `m["manual"]` (record pointers in `m["mptrs"]`, else under
+    `m["mwhere"]`). A message without swipes keeps all its manual commits on its one version, as MORS Chat and FORMAT
+    write it, and keeps them there when it gets its first alternative, so a commit of scope `message` can also be in
+    a swipe's list; wherever it is, it holds for every swipe."""
+    own, rest = [], []
+    ptrs = m.get("mptrs") or []
+    for j, mc in enumerate(m.get("manual") or []):
+        own.append((ptrs[j] if j < len(ptrs) else "%s/%d" % (m.get("mwhere", "/step/manual"), j), mc))
+    act = m.get("active", 0) if swipe is None else swipe
+    for si, sw in enumerate(m.get("swipes") or []):
+        for j, mc in enumerate(sw.get("manual") or []):
+            p = "%s/manual/%d" % (sw.get("where", "/step"), j)
+            if is_message_scope(mc):
+                own.append((p, mc))
+            elif si == act:
+                rest.append((p, mc))
+    return own + rest
+
+
+def lock_host_fns(decl_path, locks):
+    """§3.7 `state_locked(path, key…)` and `state_unlocked_keys(path, key…)`, as MORS Logic host functions.
+
+    `decl_path(path)` gives (declaration, type, has segments) or None (the load check already refused a bad path);
+    `locks` is the set of lock paths of the state the expression reads, or a callable returning it. Keys are
+    normalised as §5.2 step 1 normalises them (names are not resolved: that is for the story's writers' writes).
+    Each call is recorded as a read of the variable at `path`."""
+
+    def lockset():
+        return (locks() if callable(locks) else locks) or set()
+
+    def walk(ev, a, pos, fname):
+        path = a[0]
+        r = decl_path(path)
+        if r is None:
+            return None
+        ns, name, _, _ = parse_path(path)
+        roots = ev.roots or {}
+        if ns == "chat":
+            value = (roots.get("chat") or {}).get(name)
+        else:
+            value = ((roots.get("state") or {}).get(ns) or {}).get(name)
+        ev.add_read(path, value, pos)
+        T = r[0]
+        keys = []
+        for k in a[1:]:
+            if not isinstance(k, str):
+                ev.type_warn(pos, "%s: a key is not a string" % fname)
+                return None
+            if type_of(T) not in ("map", "any"):
+                ev.type_warn(pos, "%s: a key path through a type that is not map or any" % fname)
+                return None
+            k = norm_key(T, k)
+            keys.append(k)
+            T = sub_type(T, k)
+        return ns, name, keys, T, value
+
+    def locked(ev, a, pos, node):
+        w = walk(ev, a, pos, "state_locked")
+        if w is None:
+            return None
+        ns, name, keys, _, _ = w
+        return is_locked_at(lockset(), ns, name, keys)
+
+    def unlocked_keys(ev, a, pos, node):
+        w = walk(ev, a, pos, "state_unlocked_keys")
+        if w is None:
+            return None
+        ns, name, keys, T, value = w
+        ls = lockset()
+        if is_locked_at(ls, ns, name, keys):
+            return []
+        present, M = _lookup(value, keys)
+        if not present or M is None:
+            return []
+        if not isinstance(M, dict):
+            ev.type_warn(pos, "state_unlocked_keys: the value there is not a map")
+            return None
+        entry_locks = {lk for _, lk in locks_of(ls, ns, name)}
+        return [k for k in sorted(M, key=u16_key) if tuple(keys) + (k,) not in entry_locks]
+
+    return {"state_locked": locked, "state_unlocked_keys": unlocked_keys}
+
+
 def _get_in(v, keys):
     for k in keys:
         if v is None:
@@ -1155,33 +1321,73 @@ class Chat:
         if not self.b.may_write(wdoc, writer, ns, name):
             raise OpError("denied")
         kind = op.get("op")
-        vp = var_text(ns, name)
         if kind in ("lock", "unlock"):
+            # §10.4: a lock path is a variable or a key path into maps under it, each key normalised; each path is
+            # switched on its own
             if writer != "user":
                 raise OpError("denied")
-            if segs:
-                raise OpError("path")
+            T = decl
+            keys = []
+            for _, k in segs:
+                if type_of(T) not in ("map", "any"):
+                    raise OpError("path")
+                k = norm_key(T, k)
+                keys.append(k)
+                T = sub_type(T, k)
+            lp = bracketed(ns, name, keys)
             if kind == "lock":
-                st.locked.add(vp)
+                st.locked.add(lp)
             else:
-                st.locked.discard(vp)
+                st.locked.discard(lp)
             return "applied"
+        story = writer not in NON_STORY
+        root = st.ns[ns].get(name)
         T = decl
         keys = []
+        at = root  # the value at the place, for name resolution (§5.5)
         for _, k in segs:
             k = norm_key(T, k)
+            if story and T is not None and type_of(T) == "map" and T.get("names") is not None:
+                k, by, found = resolve_name(T, at if isinstance(at, dict) else {}, k)
+                if by is not None and ctx.making:
+                    data = {"var": bracketed(ns, name, keys), "key": norm_key(T, segs[len(keys)][1]), "by": by}
+                    data["candidates" if by == "ambiguous" else "to"] = found
+                    ctx.diags.append(diag("state.name", "info", id=item_id, data=data))
             keys.append(k)
             T = sub_type(T, k)
-        root = st.ns[ns].get(name)
+            at = at.get(k) if isinstance(at, dict) else None
         cur = _get_in(root, keys)  # step 1: a value in the way that is not a map fails
-        if writer not in NON_STORY and vp in st.locked:  # step 2
+        if kind == "delete" and story and T is not None and type_of(T) == "map" and T.get("names") is not None \
+                and isinstance(op.get("value"), str):
+            # §5.2 `delete` removes the key `value`, "normalised as in step 1", so it resolves as a name (§5.5 step 4:
+            # a new key deletes nothing)
+            k0 = norm_key(T, op["value"])
+            k, by, found = resolve_name(T, cur if isinstance(cur, dict) else {}, k0)
+            if by is not None and ctx.making:
+                data = {"var": bracketed(ns, name, keys), "key": k0, "by": by}
+                data["candidates" if by == "ambiguous" else "to"] = found
+                ctx.diags.append(diag("state.name", "info", id=item_id, data=data))
+            op = dict(op, value=k)
+        mine = locks_of(st.locked, ns, name) if story else []
+        kt = tuple(keys)
+        if any(lk == kt[:len(lk)] for _, lk in mine):  # step 2
             if ctx.making:
                 ctx.diags.append(diag("state.locked", "info", id=item_id,
                                       data={"var": bracketed(ns, name, keys), "writer": writer}))
             return "skipped"
         new_root = _set_in(root, keys, _effect(kind, cur, op, T))  # step 3
         b = NOBASE if base is None else base.ns.get(ns, {}).get(name)
-        st.ns[ns][name] = conform(new_root, decl, b)  # step 4
+        new_root = conform(new_root, decl, b)  # step 4
+        for lp, lk in mine:  # step 5: a lock below that the operation would change
+            if len(lk) > len(kt) and lk[:len(kt)] == kt:
+                p0, v0 = _lookup(root, lk)
+                p1, v1 = _lookup(new_root, lk)
+                if p0 != p1 or (p0 and not json_eq(v0, v1)):
+                    if ctx.making:
+                        ctx.diags.append(diag("state.locked", "info", id=item_id, data={
+                            "var": bracketed(ns, name, keys), "writer": writer, "lock": lp}))
+                    return "skipped"
+        st.ns[ns][name] = new_root
         return "applied"
 
     def apply_whole(self, st, ops, writer, wdoc, base, ctx, item_id=None):
@@ -1238,13 +1444,22 @@ class Chat:
             self.replay_whole(st, rec.get("ops"), w, doc, base, ctx, "%s/captures/%d/ops" % (where, i), msg_id)
         self.replay_one_by_one(st, commit.get("fallbacks"), "fallback", None, base, ctx, where + "/fallbacks", msg_id)
         for i, part in enumerate(commit.get("agents") or []):
+            # §8.1: an agent part replays operation by operation; a `seed` part conforms with no base (§5.4)
             doc = self.b.agent_by_key.get(part.get("agent"))
-            self.replay_whole(st, part.get("ops"), "agent:%s" % part.get("agent"), doc, base, ctx,
-                              "%s/agents/%d/ops" % (where, i), msg_id)
+            self.replay_one_by_one(st, part.get("ops"), "agent:%s" % part.get("agent"), doc,
+                                   None if part.get("seed") is True else base, ctx, "%s/agents/%d/ops" % (where, i),
+                                   msg_id)
 
     def apply_manuals(self, st, manuals, where, msg_id, ctx):
         for i, mc in enumerate(manuals or []):
             self.replay_whole(st, mc.get("ops"), "user", None, None, ctx, "%s/%d/ops" % (where, i), msg_id)
+            for k, v in (mc.get("picks") or {}).items():
+                st.picks[k] = deep_copy(v)
+
+    def apply_message_manuals(self, st, m, ctx):
+        """A message's manual commits in the order of §10.2 (scope `message`, then the active swipe's)."""
+        for ptr, mc in manual_seq(m):
+            self.replay_whole(st, mc.get("ops"), "user", None, None, ctx, ptr + "/ops", m["id"])
             for k, v in (mc.get("picks") or {}).items():
                 st.picks[k] = deep_copy(v)
 
@@ -1269,29 +1484,25 @@ class Chat:
     def normalise(self, owner, src, locks, ctx):
         """§11.3: one owner's values of a snapshot against the current declarations -> (values, locked paths)."""
         vals = deep_copy(src)
+        # the owner's lock paths as (variable, keys): a lock on a key path follows its variable (§11.3 step 3)
         mine = set()
         for p in locks:
-            try:
-                ns, name, _, _ = parse_path(p)
-            except OpError:
-                continue
-            if ns == owner.key:
-                mine.add(name)
+            r = lock_parts(p)
+            if r is not None and r[0] == owner.key:
+                mine.add((r[1], r[2]))
         ns = owner.key
         for m in owner.migrations:
             var = m["var"]
             if m["op"] == "rename":
                 if var in vals and m["to"] not in vals:
                     vals[m["to"]] = vals.pop(var)
-                    if var in mine:
-                        mine.discard(var)
-                        mine.add(m["to"])
+                    mine = {(m["to"], lk) if n == var else (n, lk) for n, lk in mine}
                     ctx.diags.append(diag("state.migrate", "info", id=ns, data={
                         "namespace": ns, "kind": "rename", "var": var_text(ns, var), "to": var_text(ns, m["to"])}))
             elif m["op"] == "drop":
                 if var in vals:
                     del vals[var]
-                    mine.discard(var)
+                    mine = {(n, lk) for n, lk in mine if n != var}
                     ctx.diags.append(diag("state.migrate", "info", id=ns,
                                           data={"namespace": ns, "kind": "drop", "var": var_text(ns, var)}))
             elif m["op"] == "map" and var in vals:
@@ -1320,7 +1531,7 @@ class Chat:
                 out[name] = v
             else:
                 out[name] = initial_value(decl)
-        return out, {var_text(ns, n) for n in mine if n in owner.vars}
+        return out, {bracketed(ns, n, lk) for n, lk in mine if n in owner.vars}
 
     def derive(self, upto=None, until_opening=False, ctx=None, msgs=None):
         """§8.1: the state for the history `msgs[:upto]` with the documents bound now. With `until_opening`, the
@@ -1344,14 +1555,13 @@ class Chat:
             return st
         self.apply_manuals(st, self.start.get("manual"), "/start/manual", None, ctx)
         for m in path[:k]:
-            sw = self.active(m)
-            self.apply_manuals(st, sw.get("manual"), sw["where"] + "/manual", m["id"], ctx)
+            self.apply_message_manuals(st, m, ctx)
         for m in path[k:]:
             sw = self.active(m)
             if m["role"] in ("user", "assistant"):
                 base = None if m.get("greeting") else st.copy()
                 self.apply_commit(st, sw.get("commit"), sw["where"] + "/commit", m["id"], base, ctx)
-            self.apply_manuals(st, sw.get("manual"), sw["where"] + "/manual", m["id"], ctx)
+            self.apply_message_manuals(st, m, ctx)
         return st
 
     def baseline(self, i, greeting=False):
@@ -1416,6 +1626,8 @@ class Chat:
                 r = {}
                 for k0, y in x.items():
                     k = expand(k0) if isinstance(k0, str) else k0
+                    if k in r:
+                        raise OpError("key_collision")  # §6.3: two keys that expand to the same text
                     r[k] = typed(y, sub_type(P, norm_key(P, k)) if P is not None else None)
                 return r
             return deep_copy(x)
@@ -1444,7 +1656,7 @@ class Chat:
             out["key"] = op["key"]
         return out
 
-    def run_captures(self, source, text, work, base, ctx, info=None):
+    def run_captures(self, source, text, work, base, ctx, info=None, select=None):
         """§6.5 steps 1–4 over `text` for the captures of `source` (§6.6 capture order). `work` is the state the
         `when`s read and the captures apply to (changed in place). Returns (records, errors, stripped text).
 
@@ -1466,6 +1678,8 @@ class Chat:
                     trace.append(rec)
                     tr_by[(id(doc), cd.idx)] = rec
                 if cd.source != source or not cd.valid or (id(doc), cd.idx) in self.b.disabled_captures:
+                    continue
+                if select is not None and not select(cd):
                     continue
                 if cd.when is not None:
                     if info is not None and info.get("ev") is not None:
@@ -1656,8 +1870,25 @@ class Chat:
                 pass  # §5.3: skipped with state.replay, which deriving the head reports at the recorded op
         return ops
 
+    def apply_agent_part(self, work, p, doc, base, ctx):
+        """§5.3: an agent part applies operation by operation; an operation that fails is skipped alone and is not
+        recorded (its diagnostic is MORS Agents', State reports nothing of its own); one that a lock stops is
+        recorded. A part marked `seed` conforms with no base (§5.4). Returns the part as recorded."""
+        b = None if p.get("seed") is True else base
+        kept = []
+        for op in p.get("ops") or []:
+            try:
+                self.apply_op(work, op, doc.writer, doc, b, ctx, doc.key)
+            except OpError:
+                continue
+            kept.append(deep_copy(op))
+        rec = deep_copy(p)
+        rec["ops"] = kept
+        return rec
+
     def make_agents(self, parts, work, base, ctx):
-        """§5.3: an agent part that fails is skipped whole and not recorded; State reports nothing of its own."""
+        """§5.3, §7.1: the agent parts in the order they were made. A part none of whose operations applied or
+        was stopped by a lock records nothing and is left out (an engine choice: NOTES.md)."""
         out = []
         for p in parts or []:
             key = p.get("agent")
@@ -1666,10 +1897,9 @@ class Chat:
                 raise KeyError("agent %r is not enabled" % key)
             if self.s0:
                 continue
-            sub = Ctx(True, [], ctx.mig_seen)
-            if self.apply_whole(work, p.get("ops") or [], doc.writer, doc, base, sub, key) is None:
-                ctx.diags.extend(sub.diags)
-                out.append(deep_copy(p))
+            rec = self.apply_agent_part(work, p, doc, base, ctx)
+            if rec["ops"] or not p.get("ops"):
+                out.append(rec)
         return out
 
     @staticmethod
@@ -1821,17 +2051,17 @@ class Chat:
             pos = next((j for j, a in enumerate(agents) if a.get("agent") == p.get("agent")
                         and a.get("phase") == p.get("phase")), None)
             trial = work.copy()
-            sub = Ctx(True, [], ctx.mig_seen)
             for a in agents[:pos] if pos is not None else agents:
                 d = self.b.agent_by_key.get(a.get("agent"))
-                self.apply_whole(trial, a.get("ops") or [], "agent:%s" % a.get("agent"), d, base, Ctx())
-            if self.apply_whole(trial, p.get("ops") or [], doc.writer, doc, base, sub, doc.key) is not None:
+                self.replay_one_by_one(trial, a.get("ops") or [], "agent:%s" % a.get("agent"), d,
+                                       None if a.get("seed") is True else base, Ctx(), "", m["id"])
+            rec = self.apply_agent_part(trial, p, doc, base, ctx)
+            if not rec["ops"] and p.get("ops"):
                 continue
-            ctx.diags.extend(sub.diags)
             if pos is None:
-                agents.append(deep_copy(p))
+                agents.append(rec)
             else:
-                agents[pos] = deep_copy(p)
+                agents[pos] = rec
         if self.s0:
             commit = dict(self.S0_COMMIT)
         else:
@@ -1854,12 +2084,56 @@ class Chat:
         return i
 
     def step_edit(self, step):
-        """§10.1: editing a message's text does not change its commit."""
+        """§10.1: editing a message's text does not change its commit, except through its re-read captures: at S2,
+        the captures of the message's source with `strip: false` (and `on_edit` not false) run again over the edited
+        text, as reprocess runs them, and replace only their own entries in the capture part. Nothing is stripped."""
         i = self.index(step["target"])
-        self.active(self.msgs[i])["content"] = step["text"]
+        m = self.msgs[i]
+        sw = self.active(m)
+        sw["content"] = step["text"]
+        if self.level != "S2" or sw.get("commit") is None or self.source_of(m) is None:
+            return i
+        source = self.source_of(m)
+        rereads = [(doc, cd) for doc in self.b.capture_docs() for cd in doc.captures
+                   if cd.reread and cd.source == source]
+        if not rereads:
+            return i
+        records, errors, _ = self._captures_again(i, step["text"], Ctx(True, self.diags),
+                                                  select=lambda cd: cd.reread)
+        self.reread_merge(sw, records, errors, rereads)
         return i
 
-    def _captures_again(self, i, text, ctx):
+    def reread_merge(self, sw, records, errors, rereads):
+        """§10.1: each re-read capture's record and its item of `capture_errors` are removed, and its new record or
+        item takes its place in capture order; every other record and part is kept."""
+        order = {}
+        for doc in self.b.capture_docs():
+            for cd in doc.captures:
+                order.setdefault((doc.binding if doc.kind == "lore" else None, cd.id), len(order))
+        again = {(doc.binding if doc.kind == "lore" else None, cd.id) for doc, cd in rereads}
+
+        def key(x):
+            return x.get("binding"), x.get("capture")
+
+        def merged(old, new):
+            kept = [x for x in old or [] if key(x) not in again]
+            return sorted(kept + list(new), key=lambda x: order.get(key(x), len(order)))
+
+        c = sw.get("commit") or {}
+        caps = merged(c.get("captures"), records)
+        errs = merged(c.get("capture_errors"), errors)
+        if json_eq(caps, c.get("captures") or []) and json_eq(errs, c.get("capture_errors") or []):
+            return  # an edit that changes no re-read capture's result leaves the commit as it was
+        c = dict(c)
+        c.pop("captures", None)
+        c.pop("capture_errors", None)
+        if caps:
+            c["captures"] = caps
+        if errs:
+            c["capture_errors"] = errs
+        sw["commit"] = c
+
+    def _captures_again(self, i, text, ctx, select=None):
         """Run the captures of message i's source over `text` against its baseline and its parts before the capture
         part (§10.1, §9.4 step 2). Returns (records, errors)."""
         m = self.msgs[i]
@@ -1881,7 +2155,7 @@ class Chat:
                 st.picks[k] = deep_copy(v)
         if source is None:
             return [], [], text
-        return self.run_captures(source, text, st, base, ctx)
+        return self.run_captures(source, text, st, base, ctx, select=select)
 
     def _replace_captures(self, sw, records, errors):
         c = dict(sw.get("commit") or {})
@@ -1905,8 +2179,10 @@ class Chat:
         return i
 
     def step_manual(self, step):
-        """§10.2: a manual commit, all or nothing, attached to the last message's active swipe or to the start."""
+        """§10.2: a manual commit, all or nothing, attached to the last message with its scope (`message`: the
+        message itself; `swipe` or none: its active swipe), or, without a scope, to the chat's start."""
         ops = step.get("ops") or []
+        scope = step.get("scope")
         if self.s0:
             self.diags.append(diag("state.unsupported", "warning"))
             return None
@@ -1920,9 +2196,19 @@ class Chat:
                 return None
         mc = {"ops": deep_copy(ops)}
         if self.msgs:
-            self.active(self.msgs[-1]).setdefault("manual", []).append(mc)
+            if scope in ("message", "swipe"):
+                mc["scope"] = scope
+            m = self.msgs[-1]
+            if scope == "message":
+                own = m.setdefault("manual", [])
+                ptrs = m.setdefault("mptrs", ["%s/%d" % (m.get("mwhere", "/step/manual"), j)
+                                              for j in range(len(own))])
+                own.append(mc)
+                ptrs.append("/step/manual")
+            else:
+                self.active(m).setdefault("manual", []).append(mc)
             return len(self.msgs) - 1
-        self.start["manual"].append(mc)
+        self.start["manual"].append(mc)  # the chat's start takes no scope (§10.2)
         return None
 
     def _fold_ops(self, T, U, deleted_swipes):
@@ -1984,7 +2270,8 @@ class Chat:
                 continue
             follower = self.msgs[b + 1]
             k = self.opening(self.msgs)
-            deleted_swipes = [self.active(m) for m in run]
+            # each deleted message's active swipe with every manual commit that replays on it (§10.2)
+            deleted_swipes = [dict(self.active(m), manual=[mc for _, mc in manual_seq(m)]) for m in run]
             if follower.get("greeting") and b + 1 < k:
                 # among the opening greetings: T and U after §8.1 step 3; the fold goes first among the start's
                 # manual commits; the deleted greetings' manual commits move to the greeting before the run
@@ -1996,7 +2283,7 @@ class Chat:
                 self.msgs = kept
                 self.start["manual"].insert(0, fold)
                 if a == 0:
-                    self.start["manual"].extend(moved)
+                    self.start["manual"].extend({k_: v for k_, v in mc.items() if k_ != "scope"} for mc in moved)
                 else:
                     self.active(self.msgs[a - 1]).setdefault("manual", []).extend(moved)
             else:
@@ -2099,13 +2386,18 @@ class Chat:
                     lm["greeting"] = True
                 if m.get("active", 0):
                     lm["active"] = m["active"]
+                # §12.1: a message's manual commits of scope `message` are in its `manual`
+                own = [deep_copy(mc) for _, mc in manual_seq(m) if is_message_scope(mc)]
+                if own:
+                    lm["manual"] = own
                 lm["swipes"] = []
                 for sw in m["swipes"]:
                     e = {}
                     if sw.get("commit"):
                         e["commit"] = deep_copy(sw["commit"])
-                    if sw.get("manual"):
-                        e["manual"] = deep_copy(sw["manual"])
+                    mine = [deep_copy(mc) for mc in sw.get("manual") or [] if not is_message_scope(mc)]
+                    if mine:
+                        e["manual"] = mine
                     e["sha256"] = sha256_text(sw.get("content"))
                     lm["swipes"].append(e)
                 msgs.append(lm)
@@ -2166,6 +2458,11 @@ class Chat:
                         continue
                     m["swipes"][si]["commit"] = deep_copy(e.get("commit") or {})
                     m["swipes"][si]["manual"] = deep_copy(e.get("manual") or [])
+                # §12.1: the message's own manual commits of scope `message`
+                for sw in m["swipes"]:
+                    sw["manual"] = [mc for mc in sw.get("manual") or [] if not is_message_scope(mc)]
+                m["manual"] = deep_copy(lm.get("manual") or [])
+                m.pop("mptrs", None)
         else:
             base = deep_copy(head)
             if not base.get("locked"):
@@ -2174,6 +2471,8 @@ class Chat:
                 base.pop("namespaces", None)
             self.start = {"base": base, "seeds": [], "manual": []}
             for m in self.msgs:
+                m["manual"] = []
+                m.pop("mptrs", None)
                 for sw in m["swipes"]:
                     sw["commit"] = {}
                     sw["manual"] = []
@@ -2238,15 +2537,21 @@ class Chat:
                 elif name == "state_rank" and not (type_of(r[1]) == "text" and r[1].get("enum")
                                                     and r[1].get("ordered") is True):
                     parser.semantic(a0.pos, "%r is not an ordered enum" % a0.a, "state_rank_path")
-                elif name == "state_instructions" and r[2]:
-                    parser.semantic(a0.pos, "%r does not name a variable" % a0.a, "state_instructions_path")
+                elif name in ("state_instructions", "state_locked", "state_unlocked_keys") and r[2]:
+                    parser.semantic(a0.pos, "%r does not name a variable" % a0.a, "%s_path" % name)
             return f
 
         return {"state_label": (2, 2, check("state_label")), "state_rank": (2, 2, check("state_rank")),
-                "state_instructions": (1, 1, check("state_instructions"))}
+                "state_instructions": (1, 1, check("state_instructions")),
+                "state_locked": (1, None, check("state_locked")),
+                "state_unlocked_keys": (1, None, check("state_unlocked_keys"))}
 
-    def host_fns(self, reader):
+    def host_fns(self, reader, locks=None):
+        """The State host functions (§3.7). `locks`: the lock paths of the state the expression reads (a set, or a
+        callable that returns one), for `state_locked` and `state_unlocked_keys`; the values come from the
+        evaluator's `chat` and `state` roots."""
         chat = self
+        lock_fns = lock_host_fns(lambda p: chat.decl_path(p, reader), locks)
 
         def label(ev, a, pos, node):
             r = chat.decl_path(a[0], reader)
@@ -2283,7 +2588,7 @@ class Chat:
             decl = r[0]
             return {"instructions": decl.get("instructions", ""), "examples": list(decl.get("examples") or [])}
 
-        return {"state_label": label, "state_rank": rank, "state_instructions": instructions}
+        return dict({"state_label": label, "state_rank": rank, "state_instructions": instructions}, **lock_fns)
 
     def read(self, template):
         """A template evaluated as a preset block's content in the next normal generation, nothing staged."""
@@ -2296,7 +2601,7 @@ class Chat:
             return ""
         roots = dict(head.roots(), opt={}, turn={}, **{"global": {}})
         ev = Evaluator(roots, record_reads=False)
-        ev.host_fns = self.host_fns(reader)
+        ev.host_fns = self.host_fns(reader, head.locked)
         try:
             out = ev.render(tmpl, Unit("block", "read", "content", template, "/step/template"))
         except Limit as lim:

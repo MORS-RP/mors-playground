@@ -5,7 +5,6 @@ State is `{"chat": {name: value}, "picks": {key: value}}`. The state for a histo
 commit (template part, picks, capture records) and its manual commits (§9.6). This module computes it by
 replaying commits ("S2 by replay").
 """
-import json
 import math
 
 from .logic import as_number, values_equal
@@ -77,13 +76,27 @@ def deep_merge(target, source, key=None):
     return out
 
 
+def _json_eq(a, b):
+    """JSON equality: the same type and contents, numbers by value, whatever the order of map members (§9.4,
+    revision 17: merge-by-key compares keys as JSON values)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) == type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return float(a) == float(b)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return set(a) == set(b) and all(_json_eq(a[k], b[k]) for k in a)
+    return type(a) == type(b) and a == b
+
+
 def merge_lists_by_key(t, v, key):
+    """Each source item merges into the first target item whose `key` member equals its own (as JSON values)."""
     out = [dict(x) for x in t]
     for item in v:
         if key in item:
             for i, existing in enumerate(out):
-                if key in existing and values_equal(existing[key], item[key]) and \
-                        json.dumps(existing[key]) == json.dumps(item[key]):
+                if key in existing and _json_eq(existing[key], item[key]):
                     out[i] = deep_merge(existing, item, key)
                     break
             else:
@@ -301,12 +314,20 @@ def start_state(variables, given=None):
 
 
 def active_commit(msg):
-    """(commit, record path suffix) of a history message, the active swipe's for a message with swipes."""
+    """(commit, record path suffix, manual commits) of a history message, the active swipe's for a message with
+    swipes. The manual commits are [(record path suffix, manual commit)] in replay order (Preset §9.7 revision 19,
+    State §10.2): the message's own of scope `message` (on a message with swipes, its `manual`; on one without, those
+    of its `manual` with that scope), then the active swipe's, each in the order made."""
     if "swipes" in msg:
         i = msg.get("active", 0)
         sw = msg["swipes"][i] if 0 <= i < len(msg["swipes"]) else {}
-        return sw.get("commit"), "/swipes/%d/commit" % i, sw.get("manual"), "/swipes/%d/manual" % i
-    return msg.get("commit"), "/commit", msg.get("manual"), "/manual"
+        manuals = [("/manual/%d" % j, mc) for j, mc in enumerate(msg.get("manual") or [])]
+        manuals += [("/swipes/%d/manual/%d" % (i, j), mc) for j, mc in enumerate(sw.get("manual") or [])]
+        return sw.get("commit"), "/swipes/%d/commit" % i, manuals
+    own = [(j, mc) for j, mc in enumerate(msg.get("manual") or [])]
+    manuals = [("/manual/%d" % j, mc) for j, mc in own if (mc or {}).get("scope") == "message"]
+    manuals += [("/manual/%d" % j, mc) for j, mc in own if (mc or {}).get("scope") != "message"]
+    return msg.get("commit"), "/commit", manuals
 
 
 def apply_commit(state, commit, where, msg_id, diags, parts=("template", "picks", "captures")):
@@ -344,11 +365,12 @@ def apply_commit(state, commit, where, msg_id, diags, parts=("template", "picks"
 
 
 def apply_manuals(state, manuals, where, msg_id, diags):
-    for j, mc in enumerate(manuals or []):
+    """`manuals`: [(record path suffix, manual commit)], as `active_commit` gives them."""
+    for suffix, mc in manuals or []:
         new, err = apply_all(state["chat"], mc.get("ops") or [])
         if err:
             diags.append({"code": "state.replay", "level": "warning", "id": msg_id,
-                          "path": "%s/%d/ops/%d" % (where, j, err[0]), "data": {"reason": err[1]}})
+                          "path": "%s%s/ops/%d" % (where, suffix, err[0]), "data": {"reason": err[1]}})
         else:
             state["chat"].clear()
             state["chat"].update(new)
@@ -366,9 +388,9 @@ def replay(variables, given_start, history, upto=None, record_prefix="/history")
     states = []
     n = len(history) if upto is None else upto
     for i, msg in enumerate(history[:n]):
-        commit, cwhere, manuals, mwhere = active_commit(msg)
+        commit, cwhere, manuals = active_commit(msg)
         base = "%s/%d" % (record_prefix, i)
         apply_commit(state, commit, base + cwhere, msg.get("id"), diags)
-        apply_manuals(state, manuals, base + mwhere, msg.get("id"), diags)
+        apply_manuals(state, manuals, base, msg.get("id"), diags)
         states.append(deep_copy(state))
     return start, states, diags

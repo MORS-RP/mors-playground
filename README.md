@@ -53,7 +53,8 @@ GPU time comes from the visitor's ZeroGPU quota.
   "pulled in by another entry").
 - **Not in the prompt**: one sentence for each preset block that did not run and each lore entry that did not
   reach the model, for example "its key didn't match in the last 4 messages the app scanned".
-- **State**: the chat state before and after the turn, and who wrote each change.
+- **State**: the chat state before and after the turn, and who wrote each change; a lock next to its value, and
+  the writes a lock stopped, when a trace carries them.
 - **Reply**: the model's text with the capture matches highlighted and the stripped ranges struck through,
   then the stored text and the display text.
 - **Raw JSON**: the turn as a MORS Trace 0.3 (draft) record, and a download of the whole chat's trace.
@@ -63,8 +64,9 @@ GPU time comes from the visitor's ZeroGPU quota.
 - `mors_play/`: the engine, in plain Python, with docstrings that point at the spec sections. Lore activation
   (portable policy), preset assembly with MORS Logic, captures and the state commit (history-correct by
   replaying commits), regex transforms, and Trace 0.3 documents. It passes the 83 MORS Lore 0.1 conformance
-  cases, all 135 MORS Preset cases (Preset 0.1 revision 16), the 81 MORS State 0.1 cases (draft) and the 775 rows of
-  the MORS Logic table (`pytest`), at the MORS tag `preview-2026-12`. It is one of three independent implementations
+  cases, all 135 MORS Preset cases (Preset 0.1 revision 19), the 94 MORS State 0.1 cases (draft) and the 775 rows of
+  the MORS Logic table (`pytest`), at MORS main `91201a0` (2026-12-28, after the tag `preview-2026-12`). It is one of
+  three independent implementations
   that run the same MORS conformance cases. State 0.1 runs as a library and in the case runner; the live chat in the
   app still uses the Preset's own chat state. MORS Lore 0.2 and MORS Chat 0.1 (drafts) are not implemented here yet.
 - `data/`: the Lantern preset (the MORS example), Mara's card, the Sallow Point lorebook, the recorded chat

@@ -1,7 +1,7 @@
 """MORS State 0.1 conformance: every case of tests/state/cases (mors.state.case, tests/FORMAT.md).
 
-The vendored copy in fixtures/mors has no State cases yet, so this module is skipped unless MORS_REPO points at a
-checkout that has them.
+The vendored copy in fixtures/mors has the 94 cases of MORS main 91201a0; the module is skipped only with a MORS_REPO
+checkout that lacks tests/state/cases.
 """
 import glob
 import json
